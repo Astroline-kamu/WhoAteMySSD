@@ -27,6 +27,7 @@ use who_ate_my_ssd::model::{NodeKind, SizeMode};
 use who_ate_my_ssd::scanner::macos_bulk::{BULK_BUFFER_SIZE, read_dir_bulk, stat_single_path};
 use who_ate_my_ssd::scanner::{ScanMessage, start_scan};
 use who_ate_my_ssd::tree::DiskTree;
+use who_ate_my_ssd::treemap::TreemapLayoutCache;
 use who_ate_my_ssd::volumes::list_mounted_volumes;
 use who_ate_my_ssd::watcher::{FsWatcher, WatchUpdate};
 
@@ -135,7 +136,7 @@ fn test_multithreaded_scan_hardlink_dedup_and_filter() {
                 parent_scan_id,
                 entries,
             } => {
-                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Logical);
+                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Logical, false);
             }
             ScanMessage::Finished { .. } => break,
             ScanMessage::PermissionWarning { .. } => {}
@@ -154,19 +155,29 @@ fn test_multithreaded_scan_hardlink_dedup_and_filter() {
 
     // 验证 SpaceSniffer 过滤器实时重算
     let filter = FilterQuery::parse("*.dmg >10kb");
-    tree.recompute_filter(&filter, SizeMode::Logical);
+    tree.recompute_filter(&filter, SizeMode::Logical, false);
     let root_after = tree.get(tree.root()).unwrap();
     assert_eq!(root_after.filtered_size, payload.len() as u64);
 }
 
 #[test]
-fn test_cloud_placeholder_excluded_from_local_and_isolated_in_cloud_mode() {
+fn test_cloud_placeholder_plist_size_and_dashed_treemap_overlay() {
     let tmp = TempDirGuard::new("cloud_stub");
     let root = &tmp.0;
 
-    // 本地真实文件 16 KiB + 旧版 iCloud 占位存根（模拟未下载云文件）
+    // 构造 16 KiB 本地文件 + 真实的 iCloud XML plist 占位存根（记录 4 GiB 云端大小）
     fs::write(root.join("local.bin"), vec![1u8; 16 * 1024]).unwrap();
-    fs::write(root.join(".big_movie.mp4.icloud"), vec![2u8; 512]).unwrap();
+    let icloud_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSURLNameKey</key>
+    <string>big_movie.mp4</string>
+    <key>NSURLFileSizeKey</key>
+    <integer>4294967296</integer>
+</dict>
+</plist>"#;
+    fs::write(root.join(".big_movie.mp4.icloud"), icloud_plist).unwrap();
 
     let session = start_scan(root, Some(2), true);
     let mut tree = DiskTree::new(root.clone());
@@ -177,7 +188,7 @@ fn test_cloud_placeholder_excluded_from_local_and_isolated_in_cloud_mode() {
                 parent_scan_id,
                 entries,
             } => {
-                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Allocated);
+                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Allocated, true);
             }
             ScanMessage::Finished { .. } => break,
             ScanMessage::PermissionWarning { .. } => {}
@@ -191,13 +202,51 @@ fn test_cloud_placeholder_excluded_from_local_and_isolated_in_cloud_mode() {
     let root_node = tree.get(tree.root()).unwrap();
     // 本地逻辑口径绝不混入云端占位文件
     assert_eq!(root_node.logical_size, 16 * 1024);
-    // 云端占位体积独立统计在 cloud_size 中
-    assert_eq!(root_node.cloud_size, 512);
+    // CoreFoundation 应准确提取出 plist 中的 4 GiB 云端真实大小
+    assert_eq!(root_node.cloud_size, 4_294_967_296);
 
-    // 验证 @cloud 过滤在 CloudOnly 模式下精准命中
-    let cloud_filter = FilterQuery::parse("@cloud");
-    tree.recompute_filter(&cloud_filter, SizeMode::CloudOnly);
-    assert_eq!(tree.get(tree.root()).unwrap().filtered_size, 512);
+    // 验证开启「☁ 虚线云端」叠加时，Treemap 在本地物理模式下也会画出该云端虚线占位块
+    let mut cache = TreemapLayoutCache::default();
+    let canvas = eframe::egui::Rect::from_min_max(
+        eframe::egui::pos2(0.0, 0.0),
+        eframe::egui::pos2(1000.0, 600.0),
+    );
+    cache.ensure_layout(
+        &tree,
+        tree.root(),
+        canvas,
+        SizeMode::Allocated,
+        false,
+        true,
+        3,
+    );
+    assert!(
+        cache
+            .rects
+            .iter()
+            .any(|r| r.is_cloud_only && r.cloud_size == 4_294_967_296),
+        "开启虚线叠加后应渲染 4 GiB 云端虚线块"
+    );
+
+    // 关闭「☁ 虚线云端」后，仅保留本地实心块
+    cache.ensure_layout(
+        &tree,
+        tree.root(),
+        canvas,
+        SizeMode::Allocated,
+        false,
+        false,
+        3,
+    );
+    assert!(
+        cache.rects.iter().all(|r| !r.is_cloud_only),
+        "关闭虚线叠加后不应出现云端虚线块"
+    );
+
+    // 验证 @cloud 过滤精准命中 4 GiB 云端文件（同时验证按原名 *.mp4 也能搜到 .big_movie.mp4.icloud）
+    let cloud_filter = FilterQuery::parse("@cloud *.mp4");
+    tree.recompute_filter(&cloud_filter, SizeMode::CloudOnly, true);
+    assert_eq!(tree.get(tree.root()).unwrap().filtered_size, 4_294_967_296);
 }
 
 #[test]
@@ -263,13 +312,13 @@ fn apply_watch_update(tree: &mut DiskTree, upd: WatchUpdate) {
     let now = Instant::now();
     match upd {
         WatchUpdate::UpsertFile { path, meta } => {
-            tree.upsert_file_by_path(&path, &meta, None, SizeMode::Logical, now);
+            tree.upsert_file_by_path(&path, &meta, None, SizeMode::Logical, false, now);
         }
         WatchUpdate::Removed { path } => {
             tree.remove_by_path(&path, now);
         }
         WatchUpdate::ReplaceDir { path, snapshot } => {
-            tree.replace_dir_subtree(&path, snapshot, None, SizeMode::Logical, now);
+            tree.replace_dir_subtree(&path, snapshot, None, SizeMode::Logical, false, now);
         }
         WatchUpdate::RootChanged => {}
     }

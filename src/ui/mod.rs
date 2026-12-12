@@ -81,6 +81,7 @@ pub struct DiskSnifferApp {
     focus_filter_next: bool,
     detail_level: u8,
     size_mode: SizeMode,
+    show_cloud_overlay: bool,
     color_mode: ColorMode,
     theme: AppTheme,
     applied_theme: Option<AppTheme>,
@@ -125,6 +126,7 @@ impl DiskSnifferApp {
             focus_filter_next: false,
             detail_level: 3,
             size_mode: SizeMode::Allocated,
+            show_cloud_overlay: true,
             color_mode: ColorMode::Classic,
             theme: AppTheme::Dark,
             applied_theme: None,
@@ -199,6 +201,7 @@ impl DiskSnifferApp {
                         entries,
                         filter_ref,
                         self.size_mode,
+                        self.show_cloud_overlay,
                     );
                     batches_absorbed += 1;
                 }
@@ -246,6 +249,7 @@ impl DiskSnifferApp {
                                 &meta,
                                 filter_ref,
                                 self.size_mode,
+                                self.show_cloud_overlay,
                                 now,
                             ) {
                                 volume_dirty = true;
@@ -262,6 +266,7 @@ impl DiskSnifferApp {
                                 snapshot,
                                 filter_ref,
                                 self.size_mode,
+                                self.show_cloud_overlay,
                                 now,
                             ) {
                                 volume_dirty = true;
@@ -282,6 +287,7 @@ impl DiskSnifferApp {
                     res.snapshot,
                     filter_ref,
                     self.size_mode,
+                    self.show_cloud_overlay,
                     now,
                 );
                 pending_toast = Some(format!("子目录已重扫：{}", res.path.display()));
@@ -357,7 +363,7 @@ impl DiskSnifferApp {
         self.filter_query = FilterQuery::parse(&expr);
         if self.filter_query.is_active() {
             self.tree
-                .recompute_filter(&self.filter_query, self.size_mode);
+                .recompute_filter(&self.filter_query, self.size_mode, self.show_cloud_overlay);
         } else {
             self.tree.generation = self.tree.generation.wrapping_add(1);
         }
@@ -477,6 +483,7 @@ impl eframe::App for DiskSnifferApp {
         let is_scanning = self.scan_session.is_some();
         let is_paused = self.scan_session.as_ref().is_some_and(|s| s.is_paused());
         let prev_size_mode = self.size_mode;
+        let prev_cloud_overlay = self.show_cloud_overlay;
 
         // 1. 顶部工具栏与面包屑栏
         let mut toolbar_actions = Vec::new();
@@ -494,6 +501,7 @@ impl eframe::App for DiskSnifferApp {
                 &mut self.focus_filter_next,
                 &mut self.detail_level,
                 &mut self.size_mode,
+                &mut self.show_cloud_overlay,
                 &mut self.color_mode,
                 &mut self.theme,
                 &mut self.show_sidebar,
@@ -502,11 +510,14 @@ impl eframe::App for DiskSnifferApp {
             ui.add_space(4.0);
         });
 
-        // 切换「物理占用 / 逻辑大小」时若过滤器激活，顺手重算过滤体积
-        if self.size_mode != prev_size_mode {
+        // 切换「物理占用 / 逻辑大小 / 云端」或「虚线显示云端」开关时重算过滤与布局缓存
+        if self.size_mode != prev_size_mode || self.show_cloud_overlay != prev_cloud_overlay {
             if self.filter_query.is_active() {
-                self.tree
-                    .recompute_filter(&self.filter_query, self.size_mode);
+                self.tree.recompute_filter(
+                    &self.filter_query,
+                    self.size_mode,
+                    self.show_cloud_overlay,
+                );
             }
             self.layout_cache.invalidate();
             self.top_cache.invalidate();
@@ -565,6 +576,7 @@ impl eframe::App for DiskSnifferApp {
                 self.zoom_root,
                 self.size_mode,
                 self.filter_query.is_active(),
+                self.show_cloud_overlay,
                 is_scanning,
                 is_paused,
                 self.scan_elapsed_secs,
@@ -596,6 +608,7 @@ impl eframe::App for DiskSnifferApp {
                         &mut self.top_cache,
                         self.size_mode,
                         self.filter_query.is_active(),
+                        self.show_cloud_overlay,
                         now,
                     );
                 });
@@ -629,6 +642,7 @@ impl eframe::App for DiskSnifferApp {
                 self.color_mode,
                 self.theme,
                 self.filter_query.is_active(),
+                self.show_cloud_overlay,
                 self.detail_level,
                 is_scanning,
                 now,

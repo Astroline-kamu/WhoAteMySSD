@@ -23,7 +23,9 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, Layout, RichText, Stroke};
 
-use crate::model::{FlashKind, NodeId, NodeKind, SizeMode, format_bytes, format_signed_bytes};
+use crate::model::{
+    FlashKind, NodeId, NodeKind, SizeMode, display_node_name, format_bytes, format_signed_bytes,
+};
 use crate::tree::DiskTree;
 
 /// 侧栏当前激活的页签。
@@ -55,6 +57,7 @@ pub struct TopListCache {
     last_tab: Option<SidebarTab>,
     last_size_mode: Option<SizeMode>,
     last_filter: bool,
+    last_cloud_overlay: bool,
     pub items: Vec<(NodeId, u64)>,
 }
 
@@ -67,6 +70,7 @@ impl TopListCache {
         tab: SidebarTab,
         size_mode: SizeMode,
         filter_active: bool,
+        include_cloud_overlay: bool,
     ) {
         if tab == SidebarTab::LiveFeed {
             return;
@@ -76,16 +80,25 @@ impl TopListCache {
             && self.last_tab == Some(tab)
             && self.last_size_mode == Some(size_mode)
             && self.last_filter == filter_active
+            && self.last_cloud_overlay == include_cloud_overlay
         {
             return;
         }
         let only_files = tab == SidebarTab::TopFiles;
-        self.items = tree.top_largest(scope, size_mode, filter_active, only_files, 80);
+        self.items = tree.top_largest(
+            scope,
+            size_mode,
+            filter_active,
+            include_cloud_overlay,
+            only_files,
+            80,
+        );
         self.last_generation = tree.generation;
         self.last_scope = scope;
         self.last_tab = Some(tab);
         self.last_size_mode = Some(size_mode);
         self.last_filter = filter_active;
+        self.last_cloud_overlay = include_cloud_overlay;
     }
 
     /// 切目录时清空旧缓存。
@@ -106,6 +119,7 @@ pub fn render_sidebar(
     top_cache: &mut TopListCache,
     size_mode: SizeMode,
     filter_active: bool,
+    show_cloud_overlay: bool,
     now: Instant,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
@@ -133,10 +147,17 @@ pub fn render_sidebar(
 
     match *tab {
         SidebarTab::TopFiles | SidebarTab::TopDirs => {
-            top_cache.ensure(tree, zoom_root, *tab, size_mode, filter_active);
+            top_cache.ensure(
+                tree,
+                zoom_root,
+                *tab,
+                size_mode,
+                filter_active,
+                show_cloud_overlay,
+            );
             let scope_total = tree
                 .get(zoom_root)
-                .map(|n| n.effective_size(size_mode, filter_active))
+                .map(|n| n.effective_size(size_mode, filter_active, show_cloud_overlay))
                 .unwrap_or(0);
 
             if top_cache.items.is_empty() {
@@ -166,7 +187,11 @@ pub fn render_sidebar(
                         let Some(node) = tree.get(node_id) else {
                             continue;
                         };
-                        let name = tree.name(node_id);
+                        let is_pure_cloud = node.is_cloud_only()
+                            || (node.kind == NodeKind::Dir
+                                && node.raw_size(size_mode) == 0
+                                && node.cloud_size > 0);
+                        let name = display_node_name(tree.name(node_id), node.is_cloud_only());
                         let full = tree.full_path(node_id);
                         let rel = full
                             .strip_prefix(&scope_path)
@@ -218,7 +243,7 @@ pub fn render_sidebar(
                                         },
                                     );
 
-                                    let icon = if node.is_cloud_only() {
+                                    let icon = if is_pure_cloud {
                                         "☁"
                                     } else if node.kind == NodeKind::Dir {
                                         "📁"
@@ -243,14 +268,19 @@ pub fn render_sidebar(
                                         egui::vec2(size_w, 16.0),
                                         Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            let sz_color = if node.is_cloud_only() {
+                                            let sz_color = if is_pure_cloud {
                                                 Color32::from_rgb(115, 200, 245)
                                             } else {
                                                 Color32::from_rgb(130, 210, 175)
                                             };
+                                            let sz_text = if is_pure_cloud {
+                                                format!("☁ {}", format_bytes(sz))
+                                            } else {
+                                                format_bytes(sz)
+                                            };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(format_bytes(sz))
+                                                    RichText::new(sz_text)
                                                         .small()
                                                         .color(sz_color)
                                                         .strong(),
@@ -281,8 +311,8 @@ pub fn render_sidebar(
                                 ui.painter().rect_filled(
                                     fill_bar,
                                     2.0,
-                                    if node.is_cloud_only() {
-                                        Color32::from_rgb(90, 185, 240)
+                                    if is_pure_cloud {
+                                        Color32::from_rgba_unmultiplied(90, 185, 240, 140)
                                     } else {
                                         Color32::from_rgb(85, 165, 225)
                                     },

@@ -22,7 +22,7 @@
 - **严谨的 APFS 空间口径**：
   - 支持一键切换 **物理占用**（真实 APFS 块消耗，准确反映透明压缩与稀疏文件）与 **逻辑大小**。
   - 扫描 `/` 时自动穿透 `/Users`、`/Applications` 等 APFS **Firmlink**，同时跳过 `/System/Volumes/Data`、`/Volumes/*`、`devfs` 和 `autofs` 触发点，杜绝双倍计费。
-  - **云文件零下载安全处理（`SF_DATALESS` / `.icloud`）**：只读目录元数据，绝不触发 iCloud Drive、OneDrive、Dropbox、Google Drive 等自动下载；未下载到本地的云端占位文件自动剔除出「物理占用」和「本地逻辑」统计，状态栏透明展示云端占位数量，且可一键切到「☁ 云端未下载」口径或输入 `@cloud` 单独查看。
+  - **云文件零下载 + 虚线占位可视化（`SF_DATALESS` / `.icloud`）**：现代 FileProvider 云文件直接从 `ATTR_FILE_DATALENGTH` 读取云端真实大小，旧版 `.xxx.icloud` 存根通过 `CoreFoundation` 本地解析 `NSURLFileSizeKey`，全程**绝不触发任何云端下载**；未下载云文件不计入本地 SSD 占用，并在主视图中默认以**半透明天青色虚线框**按比例同屏呈现（支持顶部 `☁ 虚线云端` 一键开关，也可切到「☁ 云端未下载」口径或 `@cloud` 单独筛查）。
   - 64 分片硬链接去重表仅在 `link_count > 1` 时进入，99.9% 普通文件零锁直通。
 - **高密度扁平 Arena 内存树**：单节点约 64 字节 + 连续 UTF-8 字符串池 + 侵入式子/兄弟双向链表 + FreeList 槽位回收，零碎片、极低内存占用。
 - **原生 macOS `FSEvents` 实时监控**：以 $O(1)$ 文件描述符监控整棵目录树或整块 APFS 卷，运行在独立串行 GCD 队列；后台自动执行 `getattrlist(2)` 状态对账并唤醒重绘，新建/增大（青绿）、缩小（琥珀）、删除（绯红）即时脉冲闪烁，并在右侧实时活动流列出明细。

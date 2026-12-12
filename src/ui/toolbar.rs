@@ -59,6 +59,7 @@ pub fn render_top_toolbar(
     focus_filter: &mut bool,
     detail_level: &mut u8,
     size_mode: &mut SizeMode,
+    show_cloud_overlay: &mut bool,
     color_mode: &mut ColorMode,
     theme: &mut AppTheme,
     show_sidebar: &mut bool,
@@ -368,7 +369,28 @@ pub fn render_top_toolbar(
                     ui.selectable_value(color_mode, ColorMode::ByAge, "修改热度");
                 });
 
-            // 体积统计口径切换（物理占用 / 本地逻辑 / 纯云端未下载）
+            // 云端虚线占位开关（在物理/逻辑模式下决定是否把未下载云文件按真实云端大小画成虚线框）
+            if *size_mode != SizeMode::CloudOnly {
+                let cloud_tip = "开启：在主矩形图中用半透明虚线框按云端真实大小标出未下载云文件（不计入本地 SSD，零下载）\n关闭：仅展示真实占用本地磁盘的实心方块";
+                if ui
+                    .selectable_label(
+                        *show_cloud_overlay,
+                        RichText::new("☁ 虚线云端")
+                            .small()
+                            .color(if *show_cloud_overlay {
+                                Color32::from_rgb(120, 205, 250)
+                            } else {
+                                Color32::from_gray(155)
+                            }),
+                    )
+                    .on_hover_text(cloud_tip)
+                    .clicked()
+                {
+                    *show_cloud_overlay = !*show_cloud_overlay;
+                }
+            }
+
+            // 体积统计口径切换（物理占用 / 本地逻辑 / 仅看云端未下载）
             egui::ComboBox::from_id_salt("size_mode_combo")
                 .selected_text(size_mode.label_zh())
                 .width(96.0)
@@ -445,6 +467,7 @@ pub fn render_status_bar(
     zoom_root: NodeId,
     size_mode: SizeMode,
     filter_active: bool,
+    show_cloud_overlay: bool,
     is_scanning: bool,
     is_paused: bool,
     scan_elapsed_secs: f64,
@@ -496,14 +519,21 @@ pub fn render_status_bar(
 
         ui.separator();
 
-        // 当前视角节点统计
+        // 当前视角节点统计（本地占用与云端虚线占位清晰分开报数）
         if let Some(node) = tree.get(zoom_root) {
-            let eff = node.effective_size(size_mode, filter_active);
+            let eff = node.effective_size(size_mode, filter_active, show_cloud_overlay);
+            let local_raw = node.raw_size(size_mode);
             let size_str = if filter_active {
                 format!(
                     "匹配 {} / 总计 {}",
                     format_bytes(eff),
-                    format_bytes(node.raw_size(size_mode))
+                    format_bytes(node.raw_display_size(size_mode, show_cloud_overlay))
+                )
+            } else if size_mode != SizeMode::CloudOnly && node.cloud_size > 0 {
+                format!(
+                    "本地 {} (+☁ {} 虚线)",
+                    format_bytes(local_raw),
+                    format_bytes(node.cloud_size)
                 )
             } else {
                 format_bytes(eff)

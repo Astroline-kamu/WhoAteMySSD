@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 
 use crate::filter::FilterQuery;
-use crate::model::{FileCategory, FlashKind, NodeId, NodeKind, SizeMode};
+use crate::model::{FileCategory, FlashKind, NodeId, NodeKind, SizeMode, display_node_name};
 use crate::scanner::macos_bulk::SingleEntryMeta;
 use crate::scanner::{ROOT_SCAN_ID, ScannedEntry, SubtreeSnapshot};
 
@@ -133,22 +133,49 @@ impl Node {
         (self.flags & FLAG_FILTER_MATCH) != 0
     }
 
-    /// 读取当前有效展示体积（考虑大小口径以及是否启用了过滤器）。
+    /// 读取当前有效展示体积（考虑大小口径、是否叠加云端虚线占位以及过滤器是否激活）。
     #[inline]
-    pub fn effective_size(&self, size_mode: SizeMode, filter_active: bool) -> u64 {
+    pub fn effective_size(
+        &self,
+        size_mode: SizeMode,
+        filter_active: bool,
+        include_cloud_overlay: bool,
+    ) -> u64 {
         if filter_active {
             self.filtered_size
         } else {
-            self.raw_size(size_mode)
+            self.raw_display_size(size_mode, include_cloud_overlay)
         }
     }
 
-    /// 按大小口径读取未过滤的真实体积。
+    /// 按大小口径读取未过滤的单一口径体积（不含叠加）。
     #[inline]
     pub fn raw_size(&self, size_mode: SizeMode) -> u64 {
         match size_mode {
             SizeMode::Allocated => self.allocated_size,
             SizeMode::Logical => self.logical_size,
+            SizeMode::CloudOnly => self.cloud_size,
+        }
+    }
+
+    /// 按大小口径与「虚线显示云端」开关读取用于 Treemap 面积分配的展示体积。
+    #[inline]
+    pub fn raw_display_size(&self, size_mode: SizeMode, include_cloud_overlay: bool) -> u64 {
+        match size_mode {
+            SizeMode::Allocated => {
+                if include_cloud_overlay {
+                    self.allocated_size.saturating_add(self.cloud_size)
+                } else {
+                    self.allocated_size
+                }
+            }
+            SizeMode::Logical => {
+                if include_cloud_overlay {
+                    self.logical_size.saturating_add(self.cloud_size)
+                } else {
+                    self.logical_size
+                }
+            }
             SizeMode::CloudOnly => self.cloud_size,
         }
     }
@@ -310,6 +337,7 @@ impl DiskTree {
         entries: Vec<ScannedEntry>,
         active_filter: Option<&FilterQuery>,
         size_mode: SizeMode,
+        include_cloud_overlay: bool,
     ) {
         let Some(&parent_node) = self.scan_id_to_node.get(&parent_scan_id) else {
             self.pending_batches.insert(parent_scan_id, entries);
@@ -378,9 +406,10 @@ impl DiskTree {
                             && !parent_excluded
                         {
                             let node = &mut self.nodes[child_id.index()];
-                            let raw = node.raw_size(size_mode);
+                            let raw = node.raw_display_size(size_mode, include_cloud_overlay);
+                            let match_name = display_node_name(&entry.name, entry.is_cloud_only);
                             if filter.matches_file(
-                                &entry.name,
+                                match_name,
                                 raw,
                                 entry.mtime_secs,
                                 node.category,
@@ -446,6 +475,7 @@ impl DiskTree {
         meta: &SingleEntryMeta,
         active_filter: Option<&FilterQuery>,
         size_mode: SizeMode,
+        include_cloud_overlay: bool,
         now: Instant,
     ) -> bool {
         let Ok(rel) = abs_path.strip_prefix(&self.root_path) else {
@@ -491,11 +521,24 @@ impl DiskTree {
                 let (new_filtered, matched) = match active_filter {
                     Some(f) if !self.is_ancestor_excluded(parent_id, f) => {
                         let raw = match size_mode {
-                            SizeMode::Allocated => new_alloc,
-                            SizeMode::Logical => new_logical,
+                            SizeMode::Allocated => {
+                                if include_cloud_overlay {
+                                    new_alloc.saturating_add(new_cloud)
+                                } else {
+                                    new_alloc
+                                }
+                            }
+                            SizeMode::Logical => {
+                                if include_cloud_overlay {
+                                    new_logical.saturating_add(new_cloud)
+                                } else {
+                                    new_logical
+                                }
+                            }
                             SizeMode::CloudOnly => new_cloud,
                         };
-                        if f.matches_file(file_name, raw, meta.mtime_secs, cat, meta.is_cloud_only)
+                        let match_name = display_node_name(file_name, meta.is_cloud_only);
+                        if f.matches_file(match_name, raw, meta.mtime_secs, cat, meta.is_cloud_only)
                         {
                             (raw, true)
                         } else {
@@ -581,9 +624,10 @@ impl DiskTree {
             && !self.is_ancestor_excluded(parent_id, f)
         {
             let node = &mut self.nodes[child_id.index()];
-            let raw = node.raw_size(size_mode);
+            let raw = node.raw_display_size(size_mode, include_cloud_overlay);
+            let match_name = display_node_name(file_name, meta.is_cloud_only);
             if f.matches_file(
-                file_name,
+                match_name,
                 raw,
                 meta.mtime_secs,
                 node.category,
@@ -662,6 +706,7 @@ impl DiskTree {
         snapshots: Vec<SubtreeSnapshot>,
         active_filter: Option<&FilterQuery>,
         size_mode: SizeMode,
+        include_cloud_overlay: bool,
         now: Instant,
     ) -> bool {
         let Ok(rel) = abs_path.strip_prefix(&self.root_path) else {
@@ -697,7 +742,13 @@ impl DiskTree {
         }
 
         // 再把最新快照挂进当前目录并汇总差值
-        self.insert_snapshot_children(dir_id, snapshots, active_filter, size_mode);
+        self.insert_snapshot_children(
+            dir_id,
+            snapshots,
+            active_filter,
+            size_mode,
+            include_cloud_overlay,
+        );
 
         let after_alloc = self.nodes[dir_id.index()].allocated_size as i64;
         let after_logical = self.nodes[dir_id.index()].logical_size as i64;
@@ -730,7 +781,12 @@ impl DiskTree {
     }
 
     /// 按当前 SpaceSniffer 过滤表达式全树重算 `filtered_size`（迭代后序遍历，零递归溢出风险）。
-    pub fn recompute_filter(&mut self, filter: &FilterQuery, size_mode: SizeMode) {
+    pub fn recompute_filter(
+        &mut self,
+        filter: &FilterQuery,
+        size_mode: SizeMode,
+        include_cloud_overlay: bool,
+    ) {
         if !filter.is_active() {
             self.generation = self.generation.wrapping_add(1);
             return;
@@ -784,13 +840,15 @@ impl DiskTree {
                     let name_end = name_start + self.nodes[id.index()].name_len as usize;
                     let name =
                         std::str::from_utf8(&self.name_slab[name_start..name_end]).unwrap_or("");
-                    let raw = self.nodes[id.index()].raw_size(size_mode);
+                    let raw =
+                        self.nodes[id.index()].raw_display_size(size_mode, include_cloud_overlay);
                     let mtime = self.nodes[id.index()].mtime_secs;
                     let cat = self.nodes[id.index()].category;
                     let is_cloud = self.nodes[id.index()].is_cloud_only();
+                    let match_name = display_node_name(name, is_cloud);
 
-                    let matched =
-                        !parent_excluded && filter.matches_file(name, raw, mtime, cat, is_cloud);
+                    let matched = !parent_excluded
+                        && filter.matches_file(match_name, raw, mtime, cat, is_cloud);
                     let n = &mut self.nodes[id.index()];
                     if matched {
                         n.flags |= FLAG_FILTER_MATCH;
@@ -827,6 +885,7 @@ impl DiskTree {
         scope: NodeId,
         size_mode: SizeMode,
         filter_active: bool,
+        include_cloud_overlay: bool,
         only_files: bool,
         limit: usize,
     ) -> Vec<(NodeId, u64)> {
@@ -847,7 +906,7 @@ impl DiskTree {
             let Some(node) = self.get(id) else {
                 continue;
             };
-            let size = node.effective_size(size_mode, filter_active);
+            let size = node.effective_size(size_mode, filter_active, include_cloud_overlay);
             if size == 0 {
                 continue;
             }
@@ -947,7 +1006,7 @@ impl DiskTree {
         let category = if kind == NodeKind::Dir {
             FileCategory::Directory
         } else {
-            FileCategory::from_filename(name)
+            FileCategory::from_filename(display_node_name(name, is_cloud_only))
         };
 
         let mut flags = FLAG_ALIVE;
@@ -1147,6 +1206,7 @@ impl DiskTree {
         snapshots: Vec<SubtreeSnapshot>,
         active_filter: Option<&FilterQuery>,
         size_mode: SizeMode,
+        include_cloud_overlay: bool,
     ) {
         let mut queue: VecDeque<(NodeId, Vec<SubtreeSnapshot>)> = VecDeque::new();
         queue.push_back((root_dir, snapshots));
@@ -1199,9 +1259,10 @@ impl DiskTree {
                         && !parent_excluded
                     {
                         let node = &mut self.nodes[child_id.index()];
-                        let raw = node.raw_size(size_mode);
+                        let raw = node.raw_display_size(size_mode, include_cloud_overlay);
+                        let match_name = display_node_name(&item.name, item.is_cloud_only);
                         if f.matches_file(
-                            &item.name,
+                            match_name,
                             raw,
                             item.mtime_secs,
                             node.category,
@@ -1336,6 +1397,7 @@ mod tests {
             }],
             None,
             SizeMode::Allocated,
+            true,
         );
 
         tree.ingest_scan_batch(
@@ -1355,6 +1417,7 @@ mod tests {
             }],
             None,
             SizeMode::Allocated,
+            true,
         );
 
         let root = tree.get(tree.root()).unwrap();

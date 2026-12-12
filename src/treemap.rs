@@ -43,8 +43,14 @@ pub struct TreemapRect {
     pub kind: NodeKind,
     /// 文件扩展名大类（着色用）。
     pub category: FileCategory,
-    /// 当前统计口径下的有效体积（字节）。
+    /// 当前统计口径下的有效展示体积（字节，若开启「虚线云端」则包含云端体积）。
     pub size: u64,
+    /// 该块中包含的本地磁盘体积（字节）。
+    pub local_size: u64,
+    /// 该块中包含的纯云端未下载体积（字节）。
+    pub cloud_size: u64,
+    /// 是否为纯云端占位块（纯云端文件、纯云端目录或纯云端折叠块 -> 渲染为半透明虚线框）。
+    pub is_cloud_only: bool,
     /// 最后修改时间戳（修改热度着色用）。
     pub mtime_secs: i64,
     /// 相对当前缩放根的嵌套深度（0 表示缩放根直接子项）。
@@ -66,6 +72,7 @@ struct LayoutKey {
     origin_y_px: i32,
     size_mode: SizeMode,
     filter_active: bool,
+    include_cloud_overlay: bool,
     detail_level: u8,
 }
 
@@ -104,6 +111,7 @@ impl TreemapLayoutCache {
     /// - `filter_active`: 过滤器是否激活
     /// - `detail_level`: SpaceSniffer 细节深度（1~6，默认 3）
     /// - `force_refresh`: 强制跳过节流立刻重排
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_layout(
         &mut self,
         tree: &DiskTree,
@@ -111,6 +119,7 @@ impl TreemapLayoutCache {
         canvas: Rect,
         size_mode: SizeMode,
         filter_active: bool,
+        include_cloud_overlay: bool,
         detail_level: u8,
     ) {
         if canvas.width() < 8.0 || canvas.height() < 8.0 {
@@ -127,6 +136,7 @@ impl TreemapLayoutCache {
             origin_y_px: canvas.min.y.round() as i32,
             size_mode,
             filter_active,
+            include_cloud_overlay,
             detail_level,
         };
 
@@ -145,6 +155,7 @@ impl TreemapLayoutCache {
             0,
             size_mode,
             filter_active,
+            include_cloud_overlay,
             &cfg,
             &mut self.rects,
         );
@@ -227,6 +238,8 @@ impl DetailConfig {
 struct LayoutItem {
     node_id: NodeId,
     size: u64,
+    local_size: u64,
+    cloud_size: u64,
     collapsed_count: Option<u32>,
 }
 
@@ -239,6 +252,7 @@ fn layout_directory(
     depth: u8,
     size_mode: SizeMode,
     filter_active: bool,
+    include_cloud_overlay: bool,
     cfg: &DetailConfig,
     out: &mut Vec<TreemapRect>,
 ) {
@@ -253,7 +267,7 @@ fn layout_directory(
     let Some(dir_node) = tree.get(dir_id) else {
         return;
     };
-    let dir_total = dir_node.effective_size(size_mode, filter_active);
+    let dir_total = dir_node.effective_size(size_mode, filter_active, include_cloud_overlay);
     if dir_total == 0 {
         return;
     }
@@ -265,6 +279,8 @@ fn layout_directory(
 
     let mut items: Vec<LayoutItem> = Vec::with_capacity(64);
     let mut small_bytes: u64 = 0;
+    let mut small_local_bytes: u64 = 0;
+    let mut small_cloud_bytes: u64 = 0;
     let mut small_count: u32 = 0;
     let mut accounted_total: u64 = 0;
 
@@ -272,19 +288,34 @@ fn layout_directory(
         let Some(child) = tree.get(child_id) else {
             continue;
         };
-        let sz = child.effective_size(size_mode, filter_active);
+        let sz = child.effective_size(size_mode, filter_active, include_cloud_overlay);
         if sz == 0 {
             continue;
         }
+        let local_sz = match size_mode {
+            SizeMode::Allocated => child.allocated_size,
+            SizeMode::Logical => child.logical_size,
+            SizeMode::CloudOnly => 0,
+        };
+        let cloud_sz = if include_cloud_overlay || size_mode == SizeMode::CloudOnly {
+            child.cloud_size
+        } else {
+            0
+        };
+
         accounted_total = accounted_total.saturating_add(sz);
         if sz >= min_bytes.max(1) {
             items.push(LayoutItem {
                 node_id: child_id,
                 size: sz,
+                local_size: local_sz,
+                cloud_size: cloud_sz,
                 collapsed_count: None,
             });
         } else {
             small_bytes = small_bytes.saturating_add(sz);
+            small_local_bytes = small_local_bytes.saturating_add(local_sz);
+            small_cloud_bytes = small_cloud_bytes.saturating_add(cloud_sz);
             small_count = small_count.saturating_add(1);
         }
     }
@@ -299,6 +330,8 @@ fn layout_directory(
     if items.len() > MAX_DIRECT_ITEMS {
         for tail in items.drain(MAX_DIRECT_ITEMS..) {
             small_bytes = small_bytes.saturating_add(tail.size);
+            small_local_bytes = small_local_bytes.saturating_add(tail.local_size);
+            small_cloud_bytes = small_cloud_bytes.saturating_add(tail.cloud_size);
             small_count = small_count.saturating_add(1);
         }
     }
@@ -307,6 +340,8 @@ fn layout_directory(
         items.push(LayoutItem {
             node_id: dir_id,
             size: small_bytes,
+            local_size: small_local_bytes,
+            cloud_size: small_cloud_bytes,
             collapsed_count: Some(small_count),
         });
     }
@@ -337,6 +372,7 @@ fn layout_directory(
 
         // 折叠聚合块直接作为叶子发射，不再下钻
         if let Some(cnt) = item.collapsed_count {
+            let pure_cloud = item.local_size == 0 && item.cloud_size > 0;
             out.push(TreemapRect {
                 node_id: item.node_id,
                 parent_id: dir_id,
@@ -345,6 +381,9 @@ fn layout_directory(
                 kind: NodeKind::Other,
                 category: FileCategory::Other,
                 size: item.size,
+                local_size: item.local_size,
+                cloud_size: item.cloud_size,
+                is_cloud_only: pure_cloud,
                 mtime_secs: 0,
                 depth,
                 expanded: false,
@@ -358,6 +397,7 @@ fn layout_directory(
         };
 
         if node.kind == NodeKind::Dir {
+            let pure_cloud = item.local_size == 0 && item.cloud_size > 0;
             let can_expand = depth < cfg.max_depth
                 && rect.width() >= cfg.min_expand_w
                 && rect.height() >= cfg.min_expand_h
@@ -391,6 +431,9 @@ fn layout_directory(
                     kind: NodeKind::Dir,
                     category: FileCategory::Directory,
                     size: item.size,
+                    local_size: item.local_size,
+                    cloud_size: item.cloud_size,
+                    is_cloud_only: pure_cloud,
                     mtime_secs: node.mtime_secs,
                     depth,
                     expanded: actually_expanded,
@@ -405,6 +448,7 @@ fn layout_directory(
                         depth + 1,
                         size_mode,
                         filter_active,
+                        include_cloud_overlay,
                         cfg,
                         out,
                     );
@@ -418,6 +462,9 @@ fn layout_directory(
                     kind: NodeKind::Dir,
                     category: FileCategory::Directory,
                     size: item.size,
+                    local_size: item.local_size,
+                    cloud_size: item.cloud_size,
+                    is_cloud_only: pure_cloud,
                     mtime_secs: node.mtime_secs,
                     depth,
                     expanded: false,
@@ -433,6 +480,9 @@ fn layout_directory(
                 kind: node.kind,
                 category: node.category,
                 size: item.size,
+                local_size: item.local_size,
+                cloud_size: item.cloud_size,
+                is_cloud_only: node.is_cloud_only(),
                 mtime_secs: node.mtime_secs,
                 depth,
                 expanded: false,
@@ -625,11 +675,20 @@ mod tests {
             ],
             None,
             SizeMode::Allocated,
+            true,
         );
 
         let mut cache = TreemapLayoutCache::default();
         let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 600.0));
-        cache.ensure_layout(&tree, tree.root(), canvas, SizeMode::Allocated, false, 3);
+        cache.ensure_layout(
+            &tree,
+            tree.root(),
+            canvas,
+            SizeMode::Allocated,
+            false,
+            true,
+            3,
+        );
 
         assert_eq!(cache.rects.len(), 3);
         let a_area = cache.rects[0].rect.area();

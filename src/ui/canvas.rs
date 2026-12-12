@@ -25,12 +25,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, RichText, Sense, Stroke, StrokeKind,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    StrokeKind,
 };
 
 use crate::model::{
-    AppTheme, ColorMode, FileCategory, FlashKind, NodeId, NodeKind, SizeMode, format_bytes,
-    format_count, format_relative_age, now_unix_secs,
+    AppTheme, ColorMode, FileCategory, FlashKind, NodeId, NodeKind, SizeMode, display_node_name,
+    format_bytes, format_count, format_relative_age, now_unix_secs,
 };
 use crate::tree::DiskTree;
 use crate::treemap::{TreemapLayoutCache, TreemapRect};
@@ -73,6 +74,7 @@ pub fn render_treemap_canvas(
     color_mode: ColorMode,
     theme: AppTheme,
     filter_active: bool,
+    show_cloud_overlay: bool,
     detail_level: u8,
     is_scanning: bool,
     now: Instant,
@@ -96,6 +98,7 @@ pub fn render_treemap_canvas(
         rect,
         size_mode,
         filter_active,
+        show_cloud_overlay,
         detail_level,
     );
 
@@ -221,6 +224,7 @@ pub fn render_treemap_canvas(
             pos,
             size_mode,
             filter_active,
+            show_cloud_overlay,
             unix_now,
         );
     }
@@ -345,13 +349,22 @@ fn draw_treemap_item(
         CornerRadius::same(2)
     };
 
-    painter.rect(
-        item.rect,
-        rounding,
-        fill,
-        Stroke::new(if item.depth == 0 { 1.2 } else { 0.8 }, border),
-        StrokeKind::Inside,
-    );
+    // 纯云端占位块（未下载文件 / 纯云端目录 / 纯云端折叠小项）：用半透明天青底色 + 虚线边框绘制，
+    // 让用户一眼分清「实心占本地 SSD」与「虚线悬在云端」的体积比例。
+    if item.is_cloud_only {
+        let (cloud_fill, dash_color) =
+            cloud_dashed_style(item.kind, theme, is_hovered, is_selected);
+        let stroke_w = if item.depth == 0 { 1.4 } else { 1.1 };
+        draw_dashed_rect(painter, item.rect, cloud_fill, dash_color, stroke_w);
+    } else {
+        painter.rect(
+            item.rect,
+            rounding,
+            fill,
+            Stroke::new(if item.depth == 0 { 1.2 } else { 0.8 }, border),
+            StrokeKind::Inside,
+        );
+    }
 
     // 实时 FSEvents 脉冲发光层：增长=青绿、缩小=琥珀、删除=绯红
     if item.collapsed_count.is_none()
@@ -378,33 +391,59 @@ fn draw_treemap_item(
         );
     }
 
-    // 折叠小项聚合块：画一条细微斜纹底感 + 聚合提示文字
+    // 折叠小项聚合块：展示聚合提示文字（纯云端折叠块标明「☁ 云端」）
     if let Some(count) = item.collapsed_count {
         if item.rect.width() >= 52.0 && item.rect.height() >= 18.0 {
             let clipped = painter.with_clip_rect(item.rect.shrink(3.0));
-            let label = format!(
-                "其余 {} 项 · {}",
-                format_count(count as u64),
-                format_bytes(item.size)
-            );
+            let label = if item.is_cloud_only {
+                format!(
+                    "☁ 其余 {} 云端项 · {}",
+                    format_count(count as u64),
+                    format_bytes(item.size)
+                )
+            } else {
+                format!(
+                    "其余 {} 项 · {}",
+                    format_count(count as u64),
+                    format_bytes(item.size)
+                )
+            };
+            let color = if item.is_cloud_only {
+                cloud_text_color(theme).1
+            } else {
+                sub_text_color
+            };
             clipped.text(
                 item.rect.center(),
                 Align2::CENTER_CENTER,
-                label,
+                fit_label_to_width(&label, item.rect.width() - 8.0, 10.5),
                 FontId::proportional(10.5),
-                sub_text_color,
+                color,
             );
         }
         return;
     }
 
-    let name = tree.name(item.node_id);
+    let raw_name = tree.name(item.node_id);
+    let name = display_node_name(raw_name, item.is_cloud_only);
+    let (final_text_color, final_sub_color) = if item.is_cloud_only {
+        cloud_text_color(theme)
+    } else {
+        (text_color, sub_text_color)
+    };
 
-    // 目录标题栏（SpaceSniffer 经典套框顶部横条）
+    // 目录标题栏（SpaceSniffer 经典套框顶部横条；混合目录并排标出本地大小与云端虚线增量）
     if let Some(header_rect) = item.header_rect {
-        let header_bg = match theme {
-            AppTheme::Dark => Color32::from_rgba_unmultiplied(0, 0, 0, 52),
-            AppTheme::ClassicLight => Color32::from_rgba_unmultiplied(90, 62, 20, 26),
+        let header_bg = if item.is_cloud_only {
+            match theme {
+                AppTheme::Dark => Color32::from_rgba_unmultiplied(65, 165, 235, 34),
+                AppTheme::ClassicLight => Color32::from_rgba_unmultiplied(45, 130, 195, 36),
+            }
+        } else {
+            match theme {
+                AppTheme::Dark => Color32::from_rgba_unmultiplied(0, 0, 0, 52),
+                AppTheme::ClassicLight => Color32::from_rgba_unmultiplied(90, 62, 20, 26),
+            }
         };
         painter.rect_filled(
             header_rect,
@@ -418,40 +457,58 @@ fn draw_treemap_item(
         );
 
         let clipped = painter.with_clip_rect(header_rect.shrink2(egui::vec2(4.0, 1.0)));
-        let size_text = format_bytes(item.size);
         let font_sz = if item.depth == 0 { 11.5 } else { 10.5 };
+        let title_str = if item.is_cloud_only {
+            format!("☁ {name}")
+        } else {
+            name.to_string()
+        };
+        let size_text = if item.is_cloud_only {
+            format!("云端 {}", format_bytes(item.cloud_size))
+        } else if item.cloud_size > 0 && header_rect.width() >= 220.0 {
+            format!(
+                "{} (+{} ☁)",
+                format_bytes(item.local_size),
+                format_bytes(item.cloud_size)
+            )
+        } else if item.cloud_size > 0 {
+            format!("{} ☁", format_bytes(item.local_size))
+        } else {
+            format_bytes(item.size)
+        };
 
         if header_rect.width() >= 120.0 {
-            let max_name_px = (header_rect.width() - 68.0).max(24.0);
-            let display_name = fit_label_to_width(name, max_name_px, font_sz);
+            let reserve_px = (size_text.chars().count() as f32 * font_sz * 0.62).max(66.0);
+            let max_name_px = (header_rect.width() - reserve_px - 10.0).max(24.0);
+            let display_name = fit_label_to_width(&title_str, max_name_px, font_sz);
             clipped.text(
                 Pos2::new(header_rect.min.x + 4.0, header_rect.center().y),
                 Align2::LEFT_CENTER,
                 display_name,
                 FontId::proportional(font_sz),
-                text_color,
+                final_text_color,
             );
             clipped.text(
                 Pos2::new(header_rect.max.x - 4.0, header_rect.center().y),
                 Align2::RIGHT_CENTER,
                 size_text,
                 FontId::proportional(font_sz - 0.5),
-                sub_text_color,
+                final_sub_color,
             );
         } else if header_rect.width() >= 42.0 {
-            let display_name = fit_label_to_width(name, header_rect.width() - 8.0, 10.0);
+            let display_name = fit_label_to_width(&title_str, header_rect.width() - 8.0, 10.0);
             clipped.text(
                 Pos2::new(header_rect.min.x + 3.0, header_rect.center().y),
                 Align2::LEFT_CENTER,
                 display_name,
                 FontId::proportional(10.0),
-                text_color,
+                final_text_color,
             );
         }
         return;
     }
 
-    // 叶子块（普通文件或未展开的紧凑目录）文字排版：按可用宽度优雅截断，避免居中把文件名前半截切掉
+    // 叶子块（普通文件、纯云端占位块或未展开的紧凑目录）文字排版
     let w = item.rect.width();
     let h = item.rect.height();
     if w < 34.0 || h < 15.0 {
@@ -459,10 +516,7 @@ fn draw_treemap_item(
     }
 
     let clipped = painter.with_clip_rect(item.rect.shrink(3.0));
-    let is_cloud = tree
-        .get(item.node_id)
-        .is_some_and(crate::tree::Node::is_cloud_only);
-    let prefix = if is_cloud {
+    let prefix = if item.is_cloud_only {
         "☁ "
     } else if item.kind == NodeKind::Dir {
         "▸ "
@@ -477,19 +531,24 @@ fn draw_treemap_item(
         let sub_y = item.rect.center().y + 7.5;
         let title_font = if w >= 150.0 && h >= 70.0 { 12.0 } else { 11.0 };
         let fitted = fit_label_to_width(&full_label, avail_text_w, title_font);
+        let sub_label = if item.is_cloud_only {
+            format!("云端 {}", format_bytes(item.size))
+        } else {
+            format_bytes(item.size)
+        };
         clipped.text(
             Pos2::new(item.rect.center().x, title_y),
             Align2::CENTER_CENTER,
             fitted,
             FontId::proportional(title_font),
-            text_color,
+            final_text_color,
         );
         clipped.text(
             Pos2::new(item.rect.center().x, sub_y),
             Align2::CENTER_CENTER,
-            format_bytes(item.size),
+            fit_label_to_width(&sub_label, avail_text_w, 10.0),
             FontId::proportional(10.0),
-            sub_text_color,
+            final_sub_color,
         );
     } else {
         let fitted = fit_label_to_width(&full_label, avail_text_w, 10.0);
@@ -498,7 +557,7 @@ fn draw_treemap_item(
             Align2::CENTER_CENTER,
             fitted,
             FontId::proportional(10.0),
-            text_color,
+            final_text_color,
         );
     }
 }
@@ -681,6 +740,7 @@ fn draw_hover_tooltip(
     pointer: Pos2,
     size_mode: SizeMode,
     filter_active: bool,
+    show_cloud_overlay: bool,
     unix_now: i64,
 ) {
     let ctx = ui.ctx();
@@ -737,12 +797,13 @@ fn draw_hover_tooltip(
                     let Some(node) = tree.get(hit.node_id) else {
                         return;
                     };
-                    let name = tree.name(hit.node_id);
+                    let raw_name = tree.name(hit.node_id);
+                    let name = display_node_name(raw_name, node.is_cloud_only());
                     let path = tree.full_path(hit.node_id);
 
                     let zoom_total = tree
                         .get(zoom_root)
-                        .map(|n| n.effective_size(size_mode, filter_active))
+                        .map(|n| n.effective_size(size_mode, filter_active, show_cloud_overlay))
                         .unwrap_or(0);
                     let pct = if zoom_total > 0 {
                         (hit.size as f64 / zoom_total as f64) * 100.0
@@ -751,7 +812,9 @@ fn draw_hover_tooltip(
                     };
 
                     ui.horizontal_wrapped(|ui| {
-                        let icon = if node.kind == NodeKind::Dir {
+                        let icon = if hit.is_cloud_only {
+                            "☁"
+                        } else if node.kind == NodeKind::Dir {
                             "📁"
                         } else {
                             "📄"
@@ -871,6 +934,78 @@ fn draw_hover_tooltip(
                     );
                 });
         });
+}
+
+/// 绘制纯云端占位块的半透明底色与四边虚线框。
+fn draw_dashed_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    fill: Color32,
+    dash_color: Color32,
+    width: f32,
+) {
+    painter.rect_filled(rect, CornerRadius::same(2), fill);
+    let r = rect.shrink((width * 0.5).max(0.5));
+    if r.width() < 3.0 || r.height() < 3.0 {
+        return;
+    }
+    let tl = r.left_top();
+    let tr = r.right_top();
+    let br = r.right_bottom();
+    let bl = r.left_bottom();
+    let shapes = Shape::dashed_line(
+        &[tl, tr, br, bl, tl],
+        Stroke::new(width, dash_color),
+        5.0,
+        3.5,
+    );
+    painter.extend(shapes);
+}
+
+/// 计算纯云端虚线块的半透明填充色与虚线描边色。
+fn cloud_dashed_style(
+    kind: NodeKind,
+    theme: AppTheme,
+    is_hovered: bool,
+    is_selected: bool,
+) -> (Color32, Color32) {
+    let boost: u8 = if is_selected {
+        28
+    } else if is_hovered {
+        16
+    } else {
+        0
+    };
+    match theme {
+        AppTheme::Dark => {
+            let base_alpha: u8 = if kind == NodeKind::Dir { 20 } else { 30 };
+            (
+                Color32::from_rgba_unmultiplied(68, 178, 248, base_alpha.saturating_add(boost)),
+                Color32::from_rgba_unmultiplied(115, 208, 255, 190u8.saturating_add(boost)),
+            )
+        }
+        AppTheme::ClassicLight => {
+            let base_alpha: u8 = if kind == NodeKind::Dir { 26 } else { 38 };
+            (
+                Color32::from_rgba_unmultiplied(55, 152, 224, base_alpha.saturating_add(boost)),
+                Color32::from_rgba_unmultiplied(36, 122, 192, 210u8.saturating_add(boost)),
+            )
+        }
+    }
+}
+
+/// 纯云端虚线块内的主/副文字配色。
+fn cloud_text_color(theme: AppTheme) -> (Color32, Color32) {
+    match theme {
+        AppTheme::Dark => (
+            Color32::from_rgb(176, 228, 255),
+            Color32::from_rgb(122, 196, 238),
+        ),
+        AppTheme::ClassicLight => (
+            Color32::from_rgb(22, 78, 128),
+            Color32::from_rgb(44, 108, 160),
+        ),
+    }
 }
 
 #[inline]

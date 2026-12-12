@@ -18,12 +18,57 @@
 //! 逻辑长度、资源分叉、inode、硬链接计数、挂载点标志和 firmlink 标志打包塞进
 //! 线程局部的 64 KiB 复用缓冲区，把 VFS 锁争用和内核态切换压缩到极致。
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::ptr;
 
 use crate::model::NodeKind;
+
+// ============================================================================
+// CoreFoundation 原生 Plist FFI（仅用于读取旧版 `.xxx.icloud` 本地存根中的真实云端大小）
+// ============================================================================
+
+type CFAllocatorRef = *const c_void;
+type CFDataRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFPropertyListRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFTypeRef = *const c_void;
+type CFTypeID = usize;
+type CFIndex = isize;
+type CFOptionFlags = usize;
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+const MAX_ICLOUD_STUB_BYTES: u64 = 8 * 1024;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+    fn CFStringCreateWithBytes(
+        alloc: CFAllocatorRef,
+        bytes: *const u8,
+        num_bytes: CFIndex,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> CFStringRef;
+    fn CFPropertyListCreateWithData(
+        alloc: CFAllocatorRef,
+        data: CFDataRef,
+        options: CFOptionFlags,
+        format: *mut isize,
+        error: *mut CFTypeRef,
+    ) -> CFPropertyListRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+    fn CFDictionaryGetTypeID() -> CFTypeID;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFRelease(cf: CFTypeRef);
+}
 
 // ============================================================================
 // Darwin <sys/attr.h> / <sys/vnode.h> / <sys/stat.h> 常量精确镜像
@@ -377,19 +422,35 @@ pub fn read_dir_bulk(dir_path: &Path, buf: &mut [u8], out: &mut Vec<BulkEntry>) 
             let is_hidden = (flags & UF_HIDDEN) != 0 || raw_name.first() == Some(&b'.');
             let name = String::from_utf8_lossy(&raw_name).into_owned();
             // 识别现代 macOS FileProvider 的 SF_DATALESS 云端无数据对象，以及旧版 iCloud `.xxx.icloud` 存根
+            let is_sf_dataless = (flags & SF_DATALESS) != 0;
             let is_legacy_icloud =
                 kind == NodeKind::File && name.starts_with('.') && name.ends_with(".icloud");
-            let is_cloud_only = (flags & SF_DATALESS) != 0 || is_legacy_icloud;
+            let is_cloud_only = is_sf_dataless || is_legacy_icloud;
 
             // 只有普通文件计入数据/资源分叉体积；纯云端占位文件物理占用强制归零，避免污染本地 SSD 统计
             let (allocated_size, logical_size) = match kind {
                 NodeKind::File => {
-                    let alloc = if is_cloud_only {
-                        0
+                    if is_cloud_only {
+                        // 现代 SF_DATALESS 的 data_len 本身就是云端真实字节数；
+                        // 旧版 `.xxx.icloud` 存根（不带 SF_DATALESS 且体积极小）则从本地 plist 读 NSURLFileSizeKey
+                        let cloud_len = if is_legacy_icloud
+                            && !is_sf_dataless
+                            && data_len <= MAX_ICLOUD_STUB_BYTES
+                        {
+                            let mut stub_path = dir_path.to_path_buf();
+                            stub_path.push(OsStr::from_bytes(&raw_name));
+                            read_legacy_icloud_cloud_size(&stub_path)
+                                .unwrap_or_else(|| data_len.saturating_add(rsrc_len))
+                        } else {
+                            data_len.saturating_add(rsrc_len)
+                        };
+                        (0, cloud_len)
                     } else {
-                        data_alloc.saturating_add(rsrc_alloc)
-                    };
-                    (alloc, data_len.saturating_add(rsrc_len))
+                        (
+                            data_alloc.saturating_add(rsrc_alloc),
+                            data_len.saturating_add(rsrc_len),
+                        )
+                    }
                 }
                 NodeKind::Dir | NodeKind::Symlink | NodeKind::Other => (0, 0),
             };
@@ -546,19 +607,29 @@ pub fn stat_single_path(path: &Path) -> io::Result<Option<SingleEntryMeta>> {
         .map(|n| n.as_bytes().first() == Some(&b'.'))
         .unwrap_or(false);
     let is_hidden = (flags & UF_HIDDEN) != 0 || name_hidden;
+    let is_sf_dataless = (flags & SF_DATALESS) != 0;
     let is_legacy_icloud = kind == NodeKind::File
         && file_name_str.starts_with('.')
         && file_name_str.ends_with(".icloud");
-    let is_cloud_only = (flags & SF_DATALESS) != 0 || is_legacy_icloud;
+    let is_cloud_only = is_sf_dataless || is_legacy_icloud;
 
     let (allocated_size, logical_size) = match kind {
         NodeKind::File => {
-            let alloc = if is_cloud_only {
-                0
+            if is_cloud_only {
+                let cloud_len =
+                    if is_legacy_icloud && !is_sf_dataless && data_len <= MAX_ICLOUD_STUB_BYTES {
+                        read_legacy_icloud_cloud_size(path)
+                            .unwrap_or_else(|| data_len.saturating_add(rsrc_len))
+                    } else {
+                        data_len.saturating_add(rsrc_len)
+                    };
+                (0, cloud_len)
             } else {
-                data_alloc.saturating_add(rsrc_alloc)
-            };
-            (alloc, data_len.saturating_add(rsrc_len))
+                (
+                    data_alloc.saturating_add(rsrc_alloc),
+                    data_len.saturating_add(rsrc_len),
+                )
+            }
         }
         NodeKind::Dir | NodeKind::Symlink | NodeKind::Other => (0, 0),
     };
@@ -576,6 +647,66 @@ pub fn stat_single_path(path: &Path) -> io::Result<Option<SingleEntryMeta>> {
         is_cloud_only,
         is_hidden,
     }))
+}
+
+/// 从旧版 iCloud Drive 本地 `.xxx.icloud` 存根（二进制或 XML plist）解析真实云端体积 `NSURLFileSizeKey`。
+///
+/// 该存根文件本身就落在本地磁盘（通常 150~400 字节），直接读取不会触发 iCloud 下载；
+/// 调用前已确保目标不带 `SF_DATALESS` 标记且体积不超过 8 KiB，双保险杜绝误唤醒云同步。
+pub fn read_legacy_icloud_cloud_size(stub_path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(stub_path).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ICLOUD_STUB_BYTES {
+        return None;
+    }
+    parse_plist_file_size(&bytes)
+}
+
+/// 使用 macOS CoreFoundation 原生解析 plist 字节流中的 `NSURLFileSizeKey` 整数值。
+fn parse_plist_file_size(bytes: &[u8]) -> Option<u64> {
+    unsafe {
+        let cf_data = CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex);
+        if cf_data.is_null() {
+            return None;
+        }
+
+        let plist =
+            CFPropertyListCreateWithData(ptr::null(), cf_data, 0, ptr::null_mut(), ptr::null_mut());
+        CFRelease(cf_data);
+        if plist.is_null() {
+            return None;
+        }
+
+        let mut result: Option<u64> = None;
+        if CFGetTypeID(plist) == CFDictionaryGetTypeID() {
+            const KEY: &[u8] = b"NSURLFileSizeKey";
+            let cf_key = CFStringCreateWithBytes(
+                ptr::null(),
+                KEY.as_ptr(),
+                KEY.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if !cf_key.is_null() {
+                let val = CFDictionaryGetValue(plist, cf_key);
+                if !val.is_null() && CFGetTypeID(val) == CFNumberGetTypeID() {
+                    let mut size_i64: i64 = 0;
+                    if CFNumberGetValue(
+                        val,
+                        K_CF_NUMBER_SINT64_TYPE,
+                        (&mut size_i64 as *mut i64).cast::<c_void>(),
+                    ) != 0
+                        && size_i64 >= 0
+                    {
+                        result = Some(size_i64 as u64);
+                    }
+                }
+                CFRelease(cf_key);
+            }
+        }
+
+        CFRelease(plist);
+        result
+    }
 }
 
 /// 将 Darwin `vtype` 枚举值映射为内部 `NodeKind`。

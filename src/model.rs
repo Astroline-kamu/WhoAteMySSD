@@ -227,6 +227,22 @@ pub enum FlashKind {
     Remove,
 }
 
+/// 获取用于界面展示的友好名称。
+///
+/// 旧版 iCloud 存根在磁盘上的真实文件名形如 `.Movie.mkv.icloud`；界面展示时剥离前导点与 `.icloud`
+/// 后缀以便一眼辨认原文件名，而底层路径与访达/废纸篓操作仍严格保留真实磁盘文件名。
+#[inline]
+pub fn display_node_name(raw_name: &str, is_cloud_only: bool) -> &str {
+    if is_cloud_only
+        && let Some(without_dot) = raw_name.strip_prefix('.')
+        && let Some(clean) = without_dot.strip_suffix(".icloud")
+        && !clean.is_empty()
+    {
+        return clean;
+    }
+    raw_name
+}
+
 /// 获取当前 Unix 时间戳（秒）。
 #[inline]
 pub fn now_unix_secs() -> i64 {

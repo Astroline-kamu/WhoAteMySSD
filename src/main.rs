@@ -98,7 +98,7 @@ fn run_headless_benchmark(target: PathBuf) {
                 parent_scan_id,
                 entries,
             } => {
-                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Allocated);
+                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Allocated, false);
             }
             ScanMessage::PermissionWarning { .. } => {
                 perm_warnings += 1;
@@ -146,7 +146,7 @@ fn run_headless_benchmark(target: PathBuf) {
     println!("------------------------------------------------------------");
     println!("Top 10 最大文件:");
     for (idx, (id, sz)) in tree
-        .top_largest(tree.root(), SizeMode::Allocated, false, true, 10)
+        .top_largest(tree.root(), SizeMode::Allocated, false, false, true, 10)
         .into_iter()
         .enumerate()
     {
