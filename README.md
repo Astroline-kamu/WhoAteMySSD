@@ -1,6 +1,6 @@
 # WhoAteMySSD
 
-**A blazing-fast, multithreaded, real-time macOS disk space analyzer with a SpaceSniffer-inspired live treemap.**
+**A blazing-fast, multithreaded, real-time macOS disk space analyzer — a native macOS tribute to the interaction and treemap view of the classic SpaceSniffer.**
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Astroline-kamu/WhoAteMySSD)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Metal-orange?logo=rust)](https://www.rust-lang.org/)
@@ -128,6 +128,10 @@ cargo build --release
 | `Esc` | Clear active filter or selection |
 | `Cmd+R` / `F5` | Rescan current root |
 | `Space` | Pause / resume active scan |
+
+## Tribute & Acknowledgements
+
+This project's visual design and interactive workflow are a heartfelt tribute to **[SpaceSniffer](https://www.uderzo.it/main_products/space_sniffer/)** by **Uderzo Software** — a timeless Windows classic that proved disk analysis doesn't have to be a static pie chart or an endless waiting bar. Its nested folder treemap, live-growing scan feedback, detail-level zoom, real-time change pulsing, and expressive filter bar directly inspired WhoAteMySSD's native macOS reimagining.
 
 ## License
 

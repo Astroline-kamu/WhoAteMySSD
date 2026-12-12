@@ -1,6 +1,6 @@
 # WhoAteMySSD（谁吃了我的 SSD）
 
-**一款面向 macOS 的底层、多线程、实时磁盘空间分析工具，交互与视图参考经典 SpaceSniffer。**
+**一款面向 macOS 的底层、多线程、实时磁盘空间分析工具——向经典 SpaceSniffer 的交互与视图致敬。**
 
 [![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Astroline-kamu/WhoAteMySSD)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Metal-orange?logo=rust)](https://www.rust-lang.org/)
@@ -106,6 +106,10 @@ cargo build --release
 | `Esc` | 清空当前过滤条件或取消选中 |
 | `Cmd+R` / `F5` | 重新扫描当前根目录 |
 | `Space` | 暂停 / 继续当前扫描 |
+
+## 致敬与鸣谢
+
+本项目的交互体验与视图设计谨向 Uderzo Software 的经典工具 **[SpaceSniffer](https://www.uderzo.it/main_products/space_sniffer/)** 致敬。SpaceSniffer 在 Windows 上开创的嵌套式矩形树图、边扫边长的实时反馈、细节层级缩放、磁盘变动脉冲提示与组合过滤栏，至今依然是磁盘分析软件里极具生命力的标杆设计——WhoAteMySSD 希望把这份直观与爽感以原生方式延续到 macOS 与 APFS 之上。
 
 ## 开源协议
 
