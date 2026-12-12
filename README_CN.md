@@ -65,6 +65,14 @@ who-ate-my-ssd --bench ~
 
 ## 快速开始
 
+### 直接下载预编译安装包（`.dmg`）
+
+前往 [GitHub Releases](https://github.com/Astroline-kamu/WhoAteMySSD/releases) 下载对应芯片架构（Apple Silicon `aarch64` 或 Intel `x86_64`）的 `.dmg`，将 `WhoAteMySSD.app` 拖入「应用程序」文件夹。由于本项目采用开源 ad-hoc 签名未做付费 Apple 公证，如首次打开被 Gatekeeper 拦截，在终端执行一次清除隔离属性即可：
+
+```bash
+xattr -cr /Applications/WhoAteMySSD.app
+```
+
 ### 从源码构建
 
 需要 macOS 13+、Xcode Command Line Tools 与 Rust 1.95+：

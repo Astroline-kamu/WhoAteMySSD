@@ -87,6 +87,14 @@ Type directly into the top filter bar (space = `AND`, `;` or `|` = `OR`):
 
 ## Quick Start
 
+### Download Prebuilt macOS App (`.dmg`)
+
+Grab the latest Apple Silicon (`aarch64`) or Intel (`x86_64`) installer from [GitHub Releases](https://github.com/Astroline-kamu/WhoAteMySSD/releases), drag `WhoAteMySSD.app` into `/Applications`, and run once if macOS Gatekeeper warns about an ad-hoc signed open-source binary:
+
+```bash
+xattr -cr /Applications/WhoAteMySSD.app
+```
+
 ### Build from Source
 
 Requires macOS 13+ and Rust 1.95+ (with Xcode Command Line Tools):

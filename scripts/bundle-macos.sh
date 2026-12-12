@@ -140,12 +140,26 @@ if [[ "$MAKE_DMG" == "true" ]]; then
 
   rm -f "$DMG_PATH"
   echo "==> 正在打包压缩镜像: $DMG_PATH..."
-  hdiutil create \
-    -volname "$APP_NAME" \
-    -srcfolder "$STAGING_DIR" \
-    -ov \
-    -format UDZO \
-    "$DMG_PATH" >/dev/null
+  # macOS 上 Spotlight 索引刚拷贝完的目录时 hdiutil 偶发 Resource busy，加入轻量重试保障 CI 稳定
+  DMG_OK=false
+  for attempt in 1 2 3; do
+    if hdiutil create \
+      -volname "$APP_NAME" \
+      -srcfolder "$STAGING_DIR" \
+      -ov \
+      -format UDZO \
+      "$DMG_PATH" >/dev/null; then
+      DMG_OK=true
+      break
+    fi
+    echo "  hdiutil 第 $attempt 次尝试受忙，2 秒后重试..." >&2
+    rm -f "$DMG_PATH"
+    sleep 2
+  done
+  if [[ "$DMG_OK" != "true" ]]; then
+    echo "错误：生成 DMG 失败" >&2
+    exit 1
+  fi
 
   echo "✓ 已生成安装镜像: $DMG_PATH"
 fi

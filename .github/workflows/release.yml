@@ -80,4 +80,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Downloads / 下载说明
+            - **Apple Silicon (M1 / M2 / M3 / M4+)**: `WhoAteMySSD-*-aarch64-apple-darwin.dmg`
+            - **Intel Mac**: `WhoAteMySSD-*-x86_64-apple-darwin.dmg`
+            - **CLI / Headless Benchmark**: `who-ate-my-ssd-*.tar.gz`
+
+            > **macOS Gatekeeper Note（未付费公证开源应用首次打开提示）**：
+            > Drag `WhoAteMySSD.app` into `/Applications`. Because this open-source build uses ad-hoc signing without Apple Developer notarization, if macOS says the app cannot be opened or is damaged, clear the quarantine flag once:
+            > ```bash
+            > xattr -cr /Applications/WhoAteMySSD.app
+            > ```
           files: artifacts/*
