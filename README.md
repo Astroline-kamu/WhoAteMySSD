@@ -22,6 +22,7 @@ Watch blocks grow and subdivide **while the scan is running**, then leave the wi
 - **APFS-Aware Accounting**:
   - Accurately separates **Allocated** (actual physical disk blocks, reflecting APFS compression & sparse files) from **Logical** byte size.
   - Traverses APFS **Firmlinks** (`/Users`, `/Applications`, `/Library`) when scanning `/` while cleanly skipping `/System/Volumes/Data`, `/Volumes/*`, `devfs`, and `autofs` triggers — zero double-counting.
+  - **Cloud-File Safe (`SF_DATALESS` & `.icloud`)**: Metadata-only `getattrlistbulk(2)` never triggers iCloud Drive, OneDrive, Dropbox, or Google Drive downloads. Un-downloaded cloud-only files (`SF_DATALESS` / `.icloud`) are excluded from both **Allocated** and **Logical** local totals, counted transparently in the status bar, and can be inspected separately via the **☁ Cloud Only** size mode or `@cloud` filter.
   - 64-shard hardlink deduplication touched **only** when `link_count > 1`.
 - **Ultra-Compact Flat Arena Memory Tree**: ~64 bytes/node + contiguous UTF-8 string slab + intrusive child/sibling linked lists + `FreeList` slot recycling. Zero per-file heap fragmentation.
 - **Real-Time macOS `FSEvents` Watcher**: Monitors an entire directory tree or APFS volume with **O(1) file descriptors** on a dedicated GCD serial queue. Performs background `getattrlist(2)` stat-reconciliation and triggers glowing pulse animations (green = grow/create, amber = shrink, red = remove) plus a live activity feed.
@@ -81,7 +82,7 @@ Type directly into the top filter bar (space = `AND`, `;` or `|` = `OR`):
 | `>100mb` / `<50kb` | Files larger than 100 MB / smaller than 50 KB (`b`, `kb`, `mb`, `gb`, `tb`) |
 | `<24h` / `>30d` / `>1y` | Modified within 24 hours / older than 30 days / older than 1 year (`min`, `h`, `d`, `w`, `mon`, `y`) |
 | `-node_modules -.git` | Exclude matching files or prune entire subtrees (`-` or `!`) |
-| `@media` `@disk` `@archive` | Category shortcuts (`@image`, `@code`, `@doc`, `@bin`, `@other`) |
+| `@media` `@disk` `@archive` `@cloud` | Category & cloud shortcuts (`@image`, `@code`, `@doc`, `@bin`, `@other`, `-@cloud`) |
 | `*.mp4;*.mov >200mb <30d -cache` | Combine freely in real time |
 
 ## Quick Start

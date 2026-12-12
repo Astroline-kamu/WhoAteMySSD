@@ -422,10 +422,12 @@ fn draw_treemap_item(
         let font_sz = if item.depth == 0 { 11.5 } else { 10.5 };
 
         if header_rect.width() >= 120.0 {
+            let max_name_px = (header_rect.width() - 68.0).max(24.0);
+            let display_name = fit_label_to_width(name, max_name_px, font_sz);
             clipped.text(
                 Pos2::new(header_rect.min.x + 4.0, header_rect.center().y),
                 Align2::LEFT_CENTER,
-                name,
+                display_name,
                 FontId::proportional(font_sz),
                 text_color,
             );
@@ -437,10 +439,11 @@ fn draw_treemap_item(
                 sub_text_color,
             );
         } else if header_rect.width() >= 42.0 {
+            let display_name = fit_label_to_width(name, header_rect.width() - 8.0, 10.0);
             clipped.text(
                 Pos2::new(header_rect.min.x + 3.0, header_rect.center().y),
                 Align2::LEFT_CENTER,
-                name,
+                display_name,
                 FontId::proportional(10.0),
                 text_color,
             );
@@ -448,7 +451,7 @@ fn draw_treemap_item(
         return;
     }
 
-    // 叶子块（普通文件或未展开的紧凑目录）文字排版：按可用空间自适应单行/双行
+    // 叶子块（普通文件或未展开的紧凑目录）文字排版：按可用宽度优雅截断，避免居中把文件名前半截切掉
     let w = item.rect.width();
     let h = item.rect.height();
     if w < 34.0 || h < 15.0 {
@@ -456,20 +459,28 @@ fn draw_treemap_item(
     }
 
     let clipped = painter.with_clip_rect(item.rect.shrink(3.0));
-    let prefix = if item.kind == NodeKind::Dir {
+    let is_cloud = tree
+        .get(item.node_id)
+        .is_some_and(crate::tree::Node::is_cloud_only);
+    let prefix = if is_cloud {
+        "☁ "
+    } else if item.kind == NodeKind::Dir {
         "▸ "
     } else {
         ""
     };
+    let full_label = format!("{prefix}{name}");
+    let avail_text_w = (w - 8.0).max(16.0);
 
     if w >= 66.0 && h >= 34.0 {
         let title_y = item.rect.center().y - 7.0;
         let sub_y = item.rect.center().y + 7.5;
         let title_font = if w >= 150.0 && h >= 70.0 { 12.0 } else { 11.0 };
+        let fitted = fit_label_to_width(&full_label, avail_text_w, title_font);
         clipped.text(
             Pos2::new(item.rect.center().x, title_y),
             Align2::CENTER_CENTER,
-            format!("{prefix}{name}"),
+            fitted,
             FontId::proportional(title_font),
             text_color,
         );
@@ -481,10 +492,11 @@ fn draw_treemap_item(
             sub_text_color,
         );
     } else {
+        let fitted = fit_label_to_width(&full_label, avail_text_w, 10.0);
         clipped.text(
             item.rect.center(),
             Align2::CENTER_CENTER,
-            format!("{prefix}{name}"),
+            fitted,
             FontId::proportional(10.0),
             text_color,
         );
@@ -763,41 +775,73 @@ fn draw_hover_tooltip(
                     );
 
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    if node.is_cloud_only() {
                         ui.label(
                             RichText::new(format!(
-                                "物理占用: {}",
-                                format_bytes(node.allocated_size)
+                                "☁ 纯云端占位文件 (SF_DATALESS) · 云端大小 {}",
+                                format_bytes(node.cloud_size)
                             ))
                             .strong()
-                            .color(Color32::from_rgb(120, 225, 175)),
+                            .color(Color32::from_rgb(115, 205, 248)),
                         );
                         ui.label(
-                            RichText::new(format!("({pct:.2}%)"))
-                                .small()
-                                .color(Color32::from_rgb(245, 210, 115)),
+                            RichText::new(
+                                "本地 SSD 实际占用: 0 B（未下载到本地，浏览不会触发下载）",
+                            )
+                            .small()
+                            .color(Color32::from_gray(195)),
                         );
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "物理占用: {}",
+                                    format_bytes(node.allocated_size)
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(120, 225, 175)),
+                            );
+                            ui.label(
+                                RichText::new(format!("({pct:.2}%)"))
+                                    .small()
+                                    .color(Color32::from_rgb(245, 210, 115)),
+                            );
+                        });
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("逻辑大小: {}", format_bytes(node.logical_size)))
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "逻辑大小: {}",
+                                    format_bytes(node.logical_size)
+                                ))
                                 .small()
                                 .color(Color32::from_gray(205)),
-                        );
-                        if node.logical_size > 0 && node.allocated_size < node.logical_size {
-                            let saved = (1.0
-                                - node.allocated_size as f64 / node.logical_size as f64)
-                                * 100.0;
-                            if saved >= 5.0 {
-                                ui.label(
-                                    RichText::new(format!("· APFS 压缩/稀疏节省 {saved:.0}%"))
-                                        .small()
-                                        .color(Color32::from_rgb(120, 200, 245)),
-                                );
+                            );
+                            if node.logical_size > 0 && node.allocated_size < node.logical_size {
+                                let saved = (1.0
+                                    - node.allocated_size as f64 / node.logical_size as f64)
+                                    * 100.0;
+                                if saved >= 5.0 {
+                                    ui.label(
+                                        RichText::new(format!("· APFS 压缩/稀疏节省 {saved:.0}%"))
+                                            .small()
+                                            .color(Color32::from_rgb(120, 200, 245)),
+                                    );
+                                }
                             }
+                        });
+
+                        if node.cloud_size > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "☁ 另含未下载云端文件: {}（不计入本地占用）",
+                                    format_bytes(node.cloud_size)
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(115, 205, 248)),
+                            );
                         }
-                    });
+                    }
 
                     if node.kind == NodeKind::Dir {
                         ui.label(
@@ -847,4 +891,36 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// 按估计像素宽度优雅截断 Treemap 方块标题（区分 ASCII 半角与中文全角字宽，避免居中裁剪切掉文件名前缀）。
+fn fit_label_to_width(s: &str, max_width_px: f32, font_size: f32) -> String {
+    let mut used_px = 0.0f32;
+    let mut out = String::new();
+    let ellipsis_px = font_size * 0.7;
+
+    for ch in s.chars() {
+        let ch_px = if ch.is_ascii() {
+            font_size * 0.56
+        } else {
+            font_size * 1.02
+        };
+        if used_px + ch_px > max_width_px {
+            // 退让足够位置塞下省略号，确保头几个字清晰可见
+            while !out.is_empty() && used_px + ellipsis_px > max_width_px {
+                if let Some(last) = out.pop() {
+                    used_px -= if last.is_ascii() {
+                        font_size * 0.56
+                    } else {
+                        font_size * 1.02
+                    };
+                }
+            }
+            out.push('…');
+            return out;
+        }
+        used_px += ch_px;
+        out.push(ch);
+    }
+    out
 }

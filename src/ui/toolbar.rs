@@ -368,18 +368,22 @@ pub fn render_top_toolbar(
                     ui.selectable_value(color_mode, ColorMode::ByAge, "修改热度");
                 });
 
-            // 体积统计口径切换
-            let size_tip = "物理占用 = APFS 实际磁盘块占用（含透明压缩/稀疏节省）\n逻辑大小 = 文件表观字节长度";
-            if ui
-                .small_button(size_mode.label_zh())
-                .on_hover_text(size_tip)
-                .clicked()
-            {
-                *size_mode = match *size_mode {
-                    SizeMode::Allocated => SizeMode::Logical,
-                    SizeMode::Logical => SizeMode::Allocated,
-                };
-            }
+            // 体积统计口径切换（物理占用 / 本地逻辑 / 纯云端未下载）
+            egui::ComboBox::from_id_salt("size_mode_combo")
+                .selected_text(size_mode.label_zh())
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(size_mode, SizeMode::Allocated, "物理占用")
+                        .on_hover_text(
+                            "APFS 实际本地磁盘块占用（含压缩/稀疏节省，自动剔除未下载云文件）",
+                        );
+                    ui.selectable_value(size_mode, SizeMode::Logical, "逻辑大小")
+                        .on_hover_text("本地已下载文件的逻辑字节大小（不含纯云端占位文件）");
+                    ui.selectable_value(size_mode, SizeMode::CloudOnly, "☁ 云端未下载")
+                        .on_hover_text(
+                            "仅查看 iCloud / OneDrive / Dropbox 等未下载到本地的云端占位文件（零下载开销）",
+                        );
+                });
 
             ui.separator();
 
@@ -549,6 +553,22 @@ pub fn render_status_bar(
                 .small()
                 .weak(),
             );
+
+            if metrics.cloud_only_files > 0 {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "☁ 云端占位 {} ({} 不占本地)",
+                        format_count(metrics.cloud_only_files),
+                        format_bytes(metrics.cloud_only_bytes)
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(120, 198, 245)),
+                )
+                .on_hover_text(
+                    "检测到 macOS SF_DATALESS / .icloud 未下载云文件，已自动排除出本地磁盘占用，且全程不会触发下载。\n切换顶部口径为「☁ 云端未下载」即可单独查看它们。",
+                );
+            }
 
             if metrics.hardlink_dups > 0 {
                 ui.separator();

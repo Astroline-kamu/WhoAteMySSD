@@ -1,7 +1,7 @@
 /*
  * Copyright (c) 2026 Niyredra All rights reserved.
  *
- * @date: 12/12/2026, 03:42 PM
+ * @date: 12/12/2026, 04:15 PM
  * @author: Niyredra <Astroline_kamu@outlook.com>
  *
  * https://niyredra.com
@@ -13,13 +13,15 @@
 
 //! 右侧可折叠洞察抽屉：Top 大文件/大目录排行榜 + FSEvents 实时磁盘变动流。
 //!
-//! 补齐 SpaceSniffer 纯矩形图在定位「埋得很深的单个巨型文件」和「刚才究竟是谁在疯狂写盘」
-//! 时的效率盲区：点击榜单项或实时流条目即可直接定位高亮并跳入其所在目录。
+//! 布局硬约束：
+//! `egui::Panel::right` 锚定在窗口右缘，若内部任何 `ui.horizontal` 里的长文件名不做截断，
+//! 面板宽度会被强行撑破并向左伸到中央画布下方导致内容被遮挡。因此本模块严格锁定
+//! `panel_w`，所有标题与路径一律走 `.truncate()` 并配悬停完整路径提示，保证永不越界。
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32, Layout, RichText, Stroke};
 
 use crate::model::{FlashKind, NodeId, NodeKind, SizeMode, format_bytes, format_signed_bytes};
 use crate::tree::DiskTree;
@@ -108,18 +110,26 @@ pub fn render_sidebar(
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
 
+    // 第一段：锁死右侧抽屉可视宽度，彻底阻止超长电影/模型文件名把 Panel::right 向左撑出边界
+    let panel_w = ui.available_width().max(200.0);
+    ui.set_max_width(panel_w);
+
     // 页签切换条
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.selectable_value(tab, SidebarTab::TopFiles, "🔥 大文件");
         ui.selectable_value(tab, SidebarTab::TopDirs, "📁 大目录");
         let live_label = if tree.activities.is_empty() {
-            "⚡ 实时变动".to_string()
+            "⚡ 实时".to_string()
         } else {
             format!("⚡ 实时 ({})", tree.activities.len())
         };
         ui.selectable_value(tab, SidebarTab::LiveFeed, live_label);
     });
     ui.separator();
+
+    // 为滚动条预留 12px 右侧呼吸位
+    let content_w = (panel_w - 14.0).max(160.0);
 
     match *tab {
         SidebarTab::TopFiles | SidebarTab::TopDirs => {
@@ -131,7 +141,12 @@ pub fn render_sidebar(
 
             if top_cache.items.is_empty() {
                 ui.add_space(16.0);
-                ui.label(RichText::new("当前视角下暂无可排行项").weak());
+                let empty_hint = if size_mode == SizeMode::CloudOnly {
+                    "当前视角下没有未下载的云端占位文件"
+                } else {
+                    "当前视角下暂无可排行项"
+                };
+                ui.label(RichText::new(empty_hint).weak());
                 return actions;
             }
 
@@ -139,7 +154,14 @@ pub fn render_sidebar(
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .max_width(panel_w)
                 .show(ui, |ui| {
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+
+                    // Frame 左右内边距共 12px，实际行内容宽度精准锁死
+                    let row_w = (content_w - 12.0).max(120.0);
+
                     for (rank, &(node_id, sz)) in top_cache.items.iter().enumerate() {
                         let Some(node) = tree.get(node_id) else {
                             continue;
@@ -169,35 +191,79 @@ pub fn render_sidebar(
                             .corner_radius(4.0)
                             .inner_margin(egui::Margin::symmetric(6, 4))
                             .show(ui, |ui| {
+                                ui.set_width(row_w);
+                                ui.set_max_width(row_w);
+
+                                // 顶部行：左起固定宽度放排名 + 截断文件名，右缘固定宽度放体积读数
+                                let rank_w = 26.0;
+                                let size_w = 66.0;
+                                let name_w = (row_w - rank_w - size_w - 8.0).max(40.0);
+
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("#{}", rank + 1))
-                                            .small()
-                                            .weak()
-                                            .monospace(),
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(rank_w, 16.0),
+                                        Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("#{}", rank + 1))
+                                                        .small()
+                                                        .weak()
+                                                        .monospace(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
                                     );
-                                    let icon = if node.kind == NodeKind::Dir {
+
+                                    let icon = if node.is_cloud_only() {
+                                        "☁"
+                                    } else if node.kind == NodeKind::Dir {
                                         "📁"
                                     } else {
                                         "📄"
                                     };
-                                    ui.label(RichText::new(format!("{icon} {name}")).strong());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(name_w, 16.0),
+                                        Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new(format_bytes(sz))
-                                                    .small()
-                                                    .color(Color32::from_rgb(130, 210, 175))
-                                                    .strong(),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{icon} {name}"))
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(size_w, 16.0),
+                                        Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let sz_color = if node.is_cloud_only() {
+                                                Color32::from_rgb(115, 200, 245)
+                                            } else {
+                                                Color32::from_rgb(130, 210, 175)
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format_bytes(sz))
+                                                        .small()
+                                                        .color(sz_color)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
                                             );
                                         },
                                     );
                                 });
 
-                                // 占比进度条
+                                // 占比进度条（严格限定为 row_w）
                                 let (bar_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), 4.0),
+                                    egui::vec2(row_w, 4.0),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect_filled(
@@ -215,13 +281,43 @@ pub fn render_sidebar(
                                 ui.painter().rect_filled(
                                     fill_bar,
                                     2.0,
-                                    Color32::from_rgb(85, 165, 225),
+                                    if node.is_cloud_only() {
+                                        Color32::from_rgb(90, 185, 240)
+                                    } else {
+                                        Color32::from_rgb(85, 165, 225)
+                                    },
                                 );
 
-                                ui.label(RichText::new(rel).small().weak());
+                                // 相对路径行同样严格截断，杜绝任何水平撑宽
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_w, 14.0),
+                                    Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&rel).small().weak())
+                                                .truncate(),
+                                        );
+                                    },
+                                );
                             })
                             .response
                             .interact(egui::Sense::click());
+
+                        let tip = if node.is_cloud_only() {
+                            format!(
+                                "{}\n☁ 纯云端未下载文件（本地 0 B · 云端 {}）",
+                                full.display(),
+                                format_bytes(node.cloud_size)
+                            )
+                        } else {
+                            format!(
+                                "{}\n物理 {} · 逻辑 {}",
+                                full.display(),
+                                format_bytes(node.allocated_size),
+                                format_bytes(node.logical_size)
+                            )
+                        };
+                        let resp = resp.on_hover_text(tip);
 
                         if resp.clicked() {
                             actions.push(SidebarAction::LocateNode(node_id));
@@ -241,12 +337,12 @@ pub fn render_sidebar(
         }
         SidebarTab::LiveFeed => {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("磁盘写入、新建或删除会在此实时跳出")
-                        .small()
-                        .weak(),
+                ui.set_max_width(content_w);
+                ui.add(
+                    egui::Label::new(RichText::new("FSEvents 实时变动流").small().weak())
+                        .truncate(),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     if !tree.activities.is_empty() && ui.small_button("清空").clicked() {
                         actions.push(SidebarAction::ClearFeed);
                     }
@@ -266,7 +362,12 @@ pub fn render_sidebar(
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .max_width(panel_w)
                 .show(ui, |ui| {
+                    ui.set_width(content_w);
+                    ui.set_max_width(content_w);
+                    let row_w = (content_w - 12.0).max(120.0);
+
                     for act in &tree.activities {
                         let (badge_color, badge) = match act.kind {
                             FlashKind::Grow => (Color32::from_rgb(70, 215, 145), "▲"),
@@ -275,7 +376,7 @@ pub fn render_sidebar(
                         };
                         let delta = match size_mode {
                             SizeMode::Allocated => act.delta_allocated,
-                            SizeMode::Logical => act.delta_logical,
+                            SizeMode::Logical | SizeMode::CloudOnly => act.delta_logical,
                         };
                         let age_secs = now.saturating_duration_since(act.timestamp).as_secs();
                         let age_label = if age_secs < 2 {
@@ -301,28 +402,70 @@ pub fn render_sidebar(
                             .corner_radius(4.0)
                             .inner_margin(egui::Margin::symmetric(6, 4))
                             .show(ui, |ui| {
+                                ui.set_width(row_w);
+                                ui.set_max_width(row_w);
+
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(badge).color(badge_color).strong());
-                                    ui.label(RichText::new(&act.summary).small().strong());
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let meta_w = if delta != 0 { 110.0 } else { 52.0 };
+                                    let left_w = (row_w - meta_w - 6.0).max(50.0);
+
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(left_w, 16.0),
+                                        Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.label(RichText::new(age_label).small().weak());
+                                            ui.label(
+                                                RichText::new(badge).color(badge_color).strong(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&act.summary).small().strong(),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(meta_w, 16.0),
+                                        Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&age_label).small().weak(),
+                                                )
+                                                .truncate(),
+                                            );
                                             if delta != 0 {
-                                                ui.label(
-                                                    RichText::new(format_signed_bytes(delta))
-                                                        .small()
-                                                        .color(badge_color)
-                                                        .strong(),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format_signed_bytes(delta))
+                                                            .small()
+                                                            .color(badge_color)
+                                                            .strong(),
+                                                    )
+                                                    .truncate(),
                                                 );
                                             }
                                         },
                                     );
                                 });
-                                ui.label(RichText::new(rel_path).small().weak());
+
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_w, 14.0),
+                                    Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&rel_path).small().weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
                             })
                             .response
-                            .interact(egui::Sense::click());
+                            .interact(egui::Sense::click())
+                            .on_hover_text(act.path.display().to_string());
 
                         if resp.clicked()
                             && let Some(nid) = act.node_id

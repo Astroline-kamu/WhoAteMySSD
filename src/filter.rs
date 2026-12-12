@@ -100,6 +100,8 @@ pub enum FilterTerm {
     AgeSecs(CmpOp, i64),
     /// 文件分类快捷匹配。
     Category(FileCategory),
+    /// 仅匹配纯云端占位文件（`@cloud` / `@icloud`）或排除云端占位文件（`-@cloud`）。
+    CloudOnly(bool),
 }
 
 /// 解析后的完整过滤查询。
@@ -136,6 +138,13 @@ impl FilterQuery {
 
             // 1. 排除项：以 `-` 或 `!` 开头
             if let Some(rest) = token.strip_prefix('-').or_else(|| token.strip_prefix('!')) {
+                if matches!(
+                    rest.to_ascii_lowercase().as_str(),
+                    "@cloud" | "@icloud" | "@云端"
+                ) {
+                    terms.push(FilterTerm::CloudOnly(false));
+                    continue;
+                }
                 if !rest.is_empty() {
                     let pats = split_or_patterns(rest);
                     if !pats.is_empty() {
@@ -146,11 +155,18 @@ impl FilterQuery {
             }
 
             // 2. 分类快捷词：以 `@` 开头
-            if let Some(cat_str) = token.strip_prefix('@')
-                && let Some(cat) = parse_category_alias(cat_str)
-            {
-                terms.push(FilterTerm::Category(cat));
-                continue;
+            if let Some(cat_str) = token.strip_prefix('@') {
+                if matches!(
+                    cat_str.to_ascii_lowercase().as_str(),
+                    "cloud" | "icloud" | "云端"
+                ) {
+                    terms.push(FilterTerm::CloudOnly(true));
+                    continue;
+                }
+                if let Some(cat) = parse_category_alias(cat_str) {
+                    terms.push(FilterTerm::Category(cat));
+                    continue;
+                }
             }
 
             // 3. 体积或年龄比较：以 `>`, `>=`, `<`, `<=` 开头
@@ -206,12 +222,14 @@ impl FilterQuery {
     /// - `size`: 当前统计口径下的文件大小（字节）
     /// - `mtime_secs`: 文件最后修改时间戳（Unix 秒）
     /// - `category`: 文件大类
+    /// - `is_cloud_only`: 是否为纯云端未下载占位文件（`SF_DATALESS` / `.icloud`）
     pub fn matches_file(
         &self,
         name: &str,
         size: u64,
         mtime_secs: i64,
         category: FileCategory,
+        is_cloud_only: bool,
     ) -> bool {
         for term in &self.terms {
             match term {
@@ -238,6 +256,11 @@ impl FilterQuery {
                 }
                 FilterTerm::Category(expected) => {
                     if category != *expected {
+                        return false;
+                    }
+                }
+                FilterTerm::CloudOnly(expected) => {
+                    if is_cloud_only != *expected {
                         return false;
                     }
                 }
@@ -399,25 +422,29 @@ mod tests {
             "movie.MP4",
             150 * 1024 * 1024,
             10_000_000 - 3600,
-            FileCategory::Media
+            FileCategory::Media,
+            false
         ));
         assert!(!q.matches_file(
             "sample_movie.mp4",
             150 * 1024 * 1024,
             10_000_000 - 3600,
-            FileCategory::Media
+            FileCategory::Media,
+            false
         ));
         assert!(!q.matches_file(
             "tiny.mp4",
             50 * 1024 * 1024,
             10_000_000 - 3600,
-            FileCategory::Media
+            FileCategory::Media,
+            false
         ));
         assert!(!q.matches_file(
             "old.mkv",
             200 * 1024 * 1024,
             10_000_000 - 86_400 * 14,
-            FileCategory::Media
+            FileCategory::Media,
+            false
         ));
     }
 

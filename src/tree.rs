@@ -42,6 +42,7 @@ const FLAG_ALIVE: u8 = 1 << 0;
 const FLAG_HARDLINK_DUP: u8 = 1 << 1;
 const FLAG_HIDDEN: u8 = 1 << 2;
 const FLAG_FILTER_MATCH: u8 = 1 << 3;
+const FLAG_CLOUD_ONLY: u8 = 1 << 4;
 
 /// 实时变动脉冲状态（独立存放，避免撑大百万个静止节点）。
 #[derive(Debug, Clone, Copy)]
@@ -67,10 +68,12 @@ pub struct TreeActivity {
 /// 布局紧凑，字段按对齐顺序排布，避免结构体内部填充浪费内存。
 #[derive(Debug, Clone)]
 pub struct Node {
-    /// 磁盘物理占用字节数（目录为整棵子树汇总，文件为自身占用）。
+    /// 磁盘物理占用字节数（目录为整棵子树本地汇总，纯云端占位文件为 0）。
     pub allocated_size: u64,
-    /// 逻辑字节数（目录为整棵子树汇总，文件为自身大小）。
+    /// 本地已下载文件逻辑字节数（目录为整棵子树本地汇总，纯云端占位文件为 0）。
     pub logical_size: u64,
+    /// 纯云端未下载占位文件（`SF_DATALESS` / `.icloud`）的云端逻辑体积汇总（不占本地 SSD）。
+    pub cloud_size: u64,
     /// 当前 SpaceSniffer 过滤器激活时的匹配体积汇总。
     pub filtered_size: u64,
     /// 最后修改时间戳（Unix 秒）。
@@ -118,6 +121,12 @@ impl Node {
         (self.flags & FLAG_HIDDEN) != 0
     }
 
+    /// 是否为未下载到本地的纯云端占位文件（`SF_DATALESS` / `.icloud`）。
+    #[inline]
+    pub fn is_cloud_only(&self) -> bool {
+        (self.flags & FLAG_CLOUD_ONLY) != 0
+    }
+
     /// 当前过滤器是否命中该节点。
     #[inline]
     pub fn is_filter_match(&self) -> bool {
@@ -130,10 +139,7 @@ impl Node {
         if filter_active {
             self.filtered_size
         } else {
-            match size_mode {
-                SizeMode::Allocated => self.allocated_size,
-                SizeMode::Logical => self.logical_size,
-            }
+            self.raw_size(size_mode)
         }
     }
 
@@ -143,6 +149,7 @@ impl Node {
         match size_mode {
             SizeMode::Allocated => self.allocated_size,
             SizeMode::Logical => self.logical_size,
+            SizeMode::CloudOnly => self.cloud_size,
         }
     }
 }
@@ -206,6 +213,8 @@ impl DiskTree {
             0,
             0,
             0,
+            0,
+            false,
             false,
             false,
             NodeId::NONE,
@@ -322,18 +331,27 @@ impl DiskTree {
 
             let mut sum_alloc: i64 = 0;
             let mut sum_logical: i64 = 0;
+            let mut sum_cloud: i64 = 0;
             let mut sum_filtered: i64 = 0;
             let mut sum_files: i64 = 0;
             let mut sum_dirs: i64 = 0;
 
             for entry in dir_entries {
+                let (node_alloc, node_logical, node_cloud) = if entry.is_cloud_only {
+                    (0, 0, entry.logical_size)
+                } else {
+                    (entry.allocated_size, entry.logical_size, 0)
+                };
+
                 let child_id = self.alloc_node(
                     &entry.name,
                     entry.kind,
-                    entry.allocated_size,
-                    entry.logical_size,
+                    node_alloc,
+                    node_logical,
+                    node_cloud,
                     entry.mtime_secs,
                     entry.is_hardlink_dup,
+                    entry.is_cloud_only,
                     entry.is_hidden,
                     dir_node,
                 );
@@ -352,8 +370,9 @@ impl DiskTree {
                     }
                     NodeKind::File | NodeKind::Symlink | NodeKind::Other => {
                         sum_files += 1;
-                        sum_alloc += entry.allocated_size as i64;
-                        sum_logical += entry.logical_size as i64;
+                        sum_alloc += node_alloc as i64;
+                        sum_logical += node_logical as i64;
+                        sum_cloud += node_cloud as i64;
 
                         if let Some(filter) = active_filter
                             && !parent_excluded
@@ -365,6 +384,7 @@ impl DiskTree {
                                 raw,
                                 entry.mtime_secs,
                                 node.category,
+                                entry.is_cloud_only,
                             ) {
                                 node.flags |= FLAG_FILTER_MATCH;
                                 node.filtered_size = raw;
@@ -380,6 +400,7 @@ impl DiskTree {
                 dir_node,
                 sum_alloc,
                 sum_logical,
+                sum_cloud,
                 sum_filtered,
                 sum_files,
                 sum_dirs,
@@ -445,6 +466,12 @@ impl DiskTree {
         let file_name = &file_name[0];
         let parent_id = self.ensure_dir_chain(parent_segs, meta.mtime_secs);
 
+        let (new_alloc, new_logical, new_cloud) = if meta.is_cloud_only {
+            (0, 0, meta.logical_size)
+        } else {
+            (meta.allocated_size, meta.logical_size, 0)
+        };
+
         if let Some(existing_id) = self.find_child_by_name(parent_id, file_name) {
             let existing_kind = self.nodes[existing_id.index()].kind;
             // 若旧节点原本是目录而现在被同名文件替换，先拆掉旧目录子树
@@ -453,21 +480,23 @@ impl DiskTree {
             } else {
                 let old_alloc = self.nodes[existing_id.index()].allocated_size;
                 let old_logical = self.nodes[existing_id.index()].logical_size;
+                let old_cloud = self.nodes[existing_id.index()].cloud_size;
                 let old_filtered = self.nodes[existing_id.index()].filtered_size;
                 let cat = self.nodes[existing_id.index()].category;
 
-                let new_alloc = meta.allocated_size;
-                let new_logical = meta.logical_size;
                 let d_alloc = new_alloc as i64 - old_alloc as i64;
                 let d_logical = new_logical as i64 - old_logical as i64;
+                let d_cloud = new_cloud as i64 - old_cloud as i64;
 
                 let (new_filtered, matched) = match active_filter {
                     Some(f) if !self.is_ancestor_excluded(parent_id, f) => {
                         let raw = match size_mode {
                             SizeMode::Allocated => new_alloc,
                             SizeMode::Logical => new_logical,
+                            SizeMode::CloudOnly => new_cloud,
                         };
-                        if f.matches_file(file_name, raw, meta.mtime_secs, cat) {
+                        if f.matches_file(file_name, raw, meta.mtime_secs, cat, meta.is_cloud_only)
+                        {
                             (raw, true)
                         } else {
                             (0, false)
@@ -481,9 +510,15 @@ impl DiskTree {
                     let n = &mut self.nodes[existing_id.index()];
                     n.allocated_size = new_alloc;
                     n.logical_size = new_logical;
+                    n.cloud_size = new_cloud;
                     n.filtered_size = new_filtered;
                     n.mtime_secs = meta.mtime_secs;
                     n.kind = meta.kind;
+                    if meta.is_cloud_only {
+                        n.flags |= FLAG_CLOUD_ONLY;
+                    } else {
+                        n.flags &= !FLAG_CLOUD_ONLY;
+                    }
                     if matched {
                         n.flags |= FLAG_FILTER_MATCH;
                     } else {
@@ -491,8 +526,8 @@ impl DiskTree {
                     }
                 }
 
-                if d_alloc != 0 || d_logical != 0 || d_filtered != 0 {
-                    self.propagate_deltas(parent_id, d_alloc, d_logical, d_filtered, 0, 0);
+                if d_alloc != 0 || d_logical != 0 || d_cloud != 0 || d_filtered != 0 {
+                    self.propagate_deltas(parent_id, d_alloc, d_logical, d_cloud, d_filtered, 0, 0);
                 }
 
                 let flash_kind = if d_alloc >= 0 && d_logical >= 0 {
@@ -501,7 +536,16 @@ impl DiskTree {
                     FlashKind::Shrink
                 };
                 self.mark_flash_chain(existing_id, flash_kind, now);
-                if d_alloc != 0 || d_logical != 0 {
+                if d_alloc != 0 || d_logical != 0 || d_cloud != 0 {
+                    let summary = if meta.is_cloud_only && d_alloc < 0 {
+                        "已释放本地副本（保留云端）"
+                    } else if !meta.is_cloud_only && d_cloud < 0 {
+                        "云文件已下载到本地"
+                    } else if d_alloc >= 0 {
+                        "文件写入/增大"
+                    } else {
+                        "文件截断/缩小"
+                    };
                     self.push_activity(TreeActivity {
                         timestamp: now,
                         path: abs_path.to_path_buf(),
@@ -509,11 +553,7 @@ impl DiskTree {
                         kind: flash_kind,
                         delta_allocated: d_alloc,
                         delta_logical: d_logical,
-                        summary: if d_alloc >= 0 {
-                            "文件写入/增大".to_string()
-                        } else {
-                            "文件截断/缩小".to_string()
-                        },
+                        summary: summary.to_string(),
                     });
                 }
                 self.generation = self.generation.wrapping_add(1);
@@ -525,10 +565,12 @@ impl DiskTree {
         let child_id = self.alloc_node(
             file_name,
             meta.kind,
-            meta.allocated_size,
-            meta.logical_size,
+            new_alloc,
+            new_logical,
+            new_cloud,
             meta.mtime_secs,
             false,
+            meta.is_cloud_only,
             meta.is_hidden,
             parent_id,
         );
@@ -540,7 +582,13 @@ impl DiskTree {
         {
             let node = &mut self.nodes[child_id.index()];
             let raw = node.raw_size(size_mode);
-            if f.matches_file(file_name, raw, meta.mtime_secs, node.category) {
+            if f.matches_file(
+                file_name,
+                raw,
+                meta.mtime_secs,
+                node.category,
+                meta.is_cloud_only,
+            ) {
                 node.flags |= FLAG_FILTER_MATCH;
                 node.filtered_size = raw;
                 d_filtered = raw as i64;
@@ -549,8 +597,9 @@ impl DiskTree {
 
         self.propagate_deltas(
             parent_id,
-            meta.allocated_size as i64,
-            meta.logical_size as i64,
+            new_alloc as i64,
+            new_logical as i64,
+            new_cloud as i64,
             d_filtered,
             1,
             0,
@@ -561,9 +610,13 @@ impl DiskTree {
             path: abs_path.to_path_buf(),
             node_id: Some(child_id),
             kind: FlashKind::Grow,
-            delta_allocated: meta.allocated_size as i64,
-            delta_logical: meta.logical_size as i64,
-            summary: "新建文件".to_string(),
+            delta_allocated: new_alloc as i64,
+            delta_logical: new_logical as i64,
+            summary: if meta.is_cloud_only {
+                "新建云端占位文件".to_string()
+            } else {
+                "新建文件".to_string()
+            },
         });
         self.generation = self.generation.wrapping_add(1);
         true
@@ -734,8 +787,10 @@ impl DiskTree {
                     let raw = self.nodes[id.index()].raw_size(size_mode);
                     let mtime = self.nodes[id.index()].mtime_secs;
                     let cat = self.nodes[id.index()].category;
+                    let is_cloud = self.nodes[id.index()].is_cloud_only();
 
-                    let matched = !parent_excluded && filter.matches_file(name, raw, mtime, cat);
+                    let matched =
+                        !parent_excluded && filter.matches_file(name, raw, mtime, cat, is_cloud);
                     let n = &mut self.nodes[id.index()];
                     if matched {
                         n.flags |= FLAG_FILTER_MATCH;
@@ -877,8 +932,10 @@ impl DiskTree {
         kind: NodeKind,
         allocated_size: u64,
         logical_size: u64,
+        cloud_size: u64,
         mtime_secs: i64,
         is_hardlink_dup: bool,
+        is_cloud_only: bool,
         is_hidden: bool,
         parent: NodeId,
     ) -> NodeId {
@@ -900,12 +957,16 @@ impl DiskTree {
         if is_hidden {
             flags |= FLAG_HIDDEN;
         }
+        if is_cloud_only {
+            flags |= FLAG_CLOUD_ONLY;
+        }
 
         let file_count = if kind == NodeKind::Dir { 0 } else { 1 };
 
         let node = Node {
             allocated_size,
             logical_size,
+            cloud_size,
             filtered_size: 0,
             mtime_secs,
             name_offset,
@@ -967,12 +1028,14 @@ impl DiskTree {
     }
 
     /// 沿父指针链向上逐层累加坡度变化量（字节与文件/目录计数）。
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn propagate_deltas(
         &mut self,
         start_dir: NodeId,
         d_alloc: i64,
         d_logical: i64,
+        d_cloud: i64,
         d_filtered: i64,
         d_files: i64,
         d_dirs: i64,
@@ -982,6 +1045,7 @@ impl DiskTree {
             let node = &mut self.nodes[cur.index()];
             node.allocated_size = apply_signed_u64(node.allocated_size, d_alloc);
             node.logical_size = apply_signed_u64(node.logical_size, d_logical);
+            node.cloud_size = apply_signed_u64(node.cloud_size, d_cloud);
             node.filtered_size = apply_signed_u64(node.filtered_size, d_filtered);
             node.file_count = apply_signed_u32(node.file_count, d_files);
             node.dir_count = apply_signed_u32(node.dir_count, d_dirs);
@@ -998,13 +1062,16 @@ impl DiskTree {
         let parent = self.nodes[target_id.index()].parent;
         let d_alloc = -(self.nodes[target_id.index()].allocated_size as i64);
         let d_logical = -(self.nodes[target_id.index()].logical_size as i64);
+        let d_cloud = -(self.nodes[target_id.index()].cloud_size as i64);
         let d_filtered = -(self.nodes[target_id.index()].filtered_size as i64);
         let d_files = -(self.nodes[target_id.index()].file_count as i64);
         let is_dir = self.nodes[target_id.index()].kind == NodeKind::Dir;
         let d_dirs = -(self.nodes[target_id.index()].dir_count as i64 + i64::from(is_dir));
 
         self.unlink_from_parent(target_id);
-        self.propagate_deltas(parent, d_alloc, d_logical, d_filtered, d_files, d_dirs);
+        self.propagate_deltas(
+            parent, d_alloc, d_logical, d_cloud, d_filtered, d_files, d_dirs,
+        );
 
         // 迭代回收整棵被删子树的所有 Arena 槽位
         let mut stack = vec![target_id];
@@ -1059,13 +1126,15 @@ impl DiskTree {
                 NodeKind::Dir,
                 0,
                 0,
+                0,
                 mtime_secs,
+                false,
                 false,
                 seg.starts_with('.'),
                 cur,
             );
             self.link_child(cur, dir_id);
-            self.propagate_deltas(cur, 0, 0, 0, 0, 1);
+            self.propagate_deltas(cur, 0, 0, 0, 0, 0, 1);
             cur = dir_id;
         }
         cur
@@ -1089,18 +1158,27 @@ impl DiskTree {
 
             let mut sum_alloc: i64 = 0;
             let mut sum_logical: i64 = 0;
+            let mut sum_cloud: i64 = 0;
             let mut sum_filtered: i64 = 0;
             let mut sum_files: i64 = 0;
             let mut sum_dirs: i64 = 0;
 
             for item in children {
+                let (node_alloc, node_logical, node_cloud) = if item.is_cloud_only {
+                    (0, 0, item.logical_size)
+                } else {
+                    (item.allocated_size, item.logical_size, 0)
+                };
+
                 let child_id = self.alloc_node(
                     &item.name,
                     item.kind,
-                    item.allocated_size,
-                    item.logical_size,
+                    node_alloc,
+                    node_logical,
+                    node_cloud,
                     item.mtime_secs,
                     false,
+                    item.is_cloud_only,
                     item.is_hidden,
                     dir_node,
                 );
@@ -1113,15 +1191,22 @@ impl DiskTree {
                     }
                 } else {
                     sum_files += 1;
-                    sum_alloc += item.allocated_size as i64;
-                    sum_logical += item.logical_size as i64;
+                    sum_alloc += node_alloc as i64;
+                    sum_logical += node_logical as i64;
+                    sum_cloud += node_cloud as i64;
 
                     if let Some(f) = active_filter
                         && !parent_excluded
                     {
                         let node = &mut self.nodes[child_id.index()];
                         let raw = node.raw_size(size_mode);
-                        if f.matches_file(&item.name, raw, item.mtime_secs, node.category) {
+                        if f.matches_file(
+                            &item.name,
+                            raw,
+                            item.mtime_secs,
+                            node.category,
+                            item.is_cloud_only,
+                        ) {
                             node.flags |= FLAG_FILTER_MATCH;
                             node.filtered_size = raw;
                             sum_filtered += raw as i64;
@@ -1134,6 +1219,7 @@ impl DiskTree {
                 dir_node,
                 sum_alloc,
                 sum_logical,
+                sum_cloud,
                 sum_filtered,
                 sum_files,
                 sum_dirs,
@@ -1245,6 +1331,7 @@ mod tests {
                 file_id: 2,
                 dev_id: 1,
                 is_hardlink_dup: false,
+                is_cloud_only: false,
                 is_hidden: false,
             }],
             None,
@@ -1263,6 +1350,7 @@ mod tests {
                 file_id: 1,
                 dev_id: 1,
                 is_hardlink_dup: false,
+                is_cloud_only: false,
                 is_hidden: false,
             }],
             None,

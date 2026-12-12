@@ -66,6 +66,8 @@ pub struct ScannedEntry {
     pub dev_id: i32,
     /// 是否为已被统计过的重复硬链接副本。
     pub is_hardlink_dup: bool,
+    /// 是否为未下载到本地的云端占位文件（`SF_DATALESS` / `.icloud`）。
+    pub is_cloud_only: bool,
     /// 是否隐藏项。
     pub is_hidden: bool,
 }
@@ -96,6 +98,8 @@ pub struct ScanMetrics {
     pub error_count: AtomicU64,
     pub skipped_mounts: AtomicU64,
     pub hardlink_dups: AtomicU64,
+    pub cloud_only_files: AtomicU64,
+    pub cloud_only_bytes: AtomicU64,
     pub active_workers: AtomicUsize,
     pub finished: AtomicBool,
 }
@@ -111,6 +115,8 @@ impl ScanMetrics {
             error_count: self.error_count.load(Ordering::Relaxed),
             skipped_mounts: self.skipped_mounts.load(Ordering::Relaxed),
             hardlink_dups: self.hardlink_dups.load(Ordering::Relaxed),
+            cloud_only_files: self.cloud_only_files.load(Ordering::Relaxed),
+            cloud_only_bytes: self.cloud_only_bytes.load(Ordering::Relaxed),
             active_workers: self.active_workers.load(Ordering::Relaxed),
             finished: self.finished.load(Ordering::Acquire),
         }
@@ -127,6 +133,8 @@ pub struct ScanMetricsSnapshot {
     pub error_count: u64,
     pub skipped_mounts: u64,
     pub hardlink_dups: u64,
+    pub cloud_only_files: u64,
+    pub cloud_only_bytes: u64,
     pub active_workers: usize,
     pub finished: bool,
 }
@@ -517,12 +525,18 @@ fn process_directory(
     let mut local_alloc: u64 = 0;
     let mut local_logical: u64 = 0;
     let mut local_dups: u64 = 0;
+    let mut local_cloud_files: u64 = 0;
+    let mut local_cloud_bytes: u64 = 0;
     let mut local_skipped_mounts: u64 = 0;
     let mut pushed_subdirs: usize = 0;
 
     for entry in raw_entries.drain(..) {
         match entry.kind {
             NodeKind::Dir => {
+                // 纯云端未物化的 dataless 目录绝不下钻，避免 open() 触发 FileProvider 枚举或拉取云端目录树
+                if entry.is_cloud_only {
+                    continue;
+                }
                 let child_path = join_raw_path(&task.path, &entry.raw_name);
 
                 // macOS 边界防护：跳过其他挂载点、autofs 触发器，以及扫描 `/` 时的重复数据卷/虚拟目录
@@ -564,6 +578,7 @@ fn process_directory(
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
                     is_hardlink_dup: false,
+                    is_cloud_only: false,
                     is_hidden: entry.is_hidden,
                 });
             }
@@ -573,16 +588,23 @@ fn process_directory(
                 let mut logical = entry.logical_size;
                 let mut is_dup = false;
 
-                // 仅多硬链接文件进入分片去重表，保证物理空间绝不重复计费
-                if entry.link_count > 1 && !state.hardlinks.insert(entry.dev_id, entry.file_id) {
+                if entry.is_cloud_only {
+                    // 纯云端占位文件不计入本地物理/逻辑汇总，独立记入云端统计
                     alloc = 0;
-                    logical = 0;
-                    is_dup = true;
-                    local_dups += 1;
+                    local_cloud_files += 1;
+                    local_cloud_bytes = local_cloud_bytes.saturating_add(logical);
+                } else {
+                    // 仅多硬链接文件进入分片去重表，保证物理空间绝不重复计费
+                    if entry.link_count > 1 && !state.hardlinks.insert(entry.dev_id, entry.file_id)
+                    {
+                        alloc = 0;
+                        logical = 0;
+                        is_dup = true;
+                        local_dups += 1;
+                    }
+                    local_alloc = local_alloc.saturating_add(alloc);
+                    local_logical = local_logical.saturating_add(logical);
                 }
-
-                local_alloc = local_alloc.saturating_add(alloc);
-                local_logical = local_logical.saturating_add(logical);
 
                 batch.push(ScannedEntry {
                     name: entry.name,
@@ -594,6 +616,7 @@ fn process_directory(
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
                     is_hardlink_dup: is_dup,
+                    is_cloud_only: entry.is_cloud_only,
                     is_hidden: entry.is_hidden,
                 });
             }
@@ -609,6 +632,7 @@ fn process_directory(
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
                     is_hardlink_dup: false,
+                    is_cloud_only: false,
                     is_hidden: entry.is_hidden,
                 });
             }
@@ -639,6 +663,16 @@ fn process_directory(
             .metrics
             .hardlink_dups
             .fetch_add(local_dups, Ordering::Relaxed);
+    }
+    if local_cloud_files > 0 {
+        state
+            .metrics
+            .cloud_only_files
+            .fetch_add(local_cloud_files, Ordering::Relaxed);
+        state
+            .metrics
+            .cloud_only_bytes
+            .fetch_add(local_cloud_bytes, Ordering::Relaxed);
     }
     if local_skipped_mounts > 0 {
         state
@@ -704,6 +738,7 @@ pub struct SubtreeSnapshot {
     pub mtime_secs: i64,
     pub file_id: u64,
     pub dev_id: i32,
+    pub is_cloud_only: bool,
     pub is_hidden: bool,
     pub children: Vec<SubtreeSnapshot>,
 }
@@ -757,7 +792,7 @@ fn scan_subtree_recursive(
 
         match entry.kind {
             NodeKind::Dir => {
-                if entry.is_mount_point && !entry.is_firmlink {
+                if entry.is_cloud_only || (entry.is_mount_point && !entry.is_firmlink) {
                     continue;
                 }
                 if !entry.is_firmlink && !visited.insert((entry.dev_id, entry.file_id)) {
@@ -781,17 +816,19 @@ fn scan_subtree_recursive(
                     mtime_secs: entry.mtime_secs,
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
+                    is_cloud_only: false,
                     is_hidden: entry.is_hidden,
                     children,
                 });
             }
             NodeKind::File => {
-                let (alloc, logical) =
-                    if entry.link_count > 1 && !hardlinks.insert((entry.dev_id, entry.file_id)) {
-                        (0, 0)
-                    } else {
-                        (entry.allocated_size, entry.logical_size)
-                    };
+                let (alloc, logical) = if entry.is_cloud_only {
+                    (0, entry.logical_size)
+                } else if entry.link_count > 1 && !hardlinks.insert((entry.dev_id, entry.file_id)) {
+                    (0, 0)
+                } else {
+                    (entry.allocated_size, entry.logical_size)
+                };
                 out.push(SubtreeSnapshot {
                     name: entry.name,
                     kind: NodeKind::File,
@@ -800,6 +837,7 @@ fn scan_subtree_recursive(
                     mtime_secs: entry.mtime_secs,
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
+                    is_cloud_only: entry.is_cloud_only,
                     is_hidden: entry.is_hidden,
                     children: Vec::new(),
                 });
@@ -813,6 +851,7 @@ fn scan_subtree_recursive(
                     mtime_secs: entry.mtime_secs,
                     file_id: entry.file_id,
                     dev_id: entry.dev_id,
+                    is_cloud_only: false,
                     is_hidden: entry.is_hidden,
                     children: Vec::new(),
                 });

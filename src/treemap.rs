@@ -593,6 +593,7 @@ mod tests {
                     file_id: 1,
                     dev_id: 1,
                     is_hardlink_dup: false,
+                    is_cloud_only: false,
                     is_hidden: false,
                 },
                 ScannedEntry {
@@ -605,6 +606,7 @@ mod tests {
                     file_id: 2,
                     dev_id: 1,
                     is_hardlink_dup: false,
+                    is_cloud_only: false,
                     is_hidden: false,
                 },
                 ScannedEntry {
@@ -617,6 +619,7 @@ mod tests {
                     file_id: 3,
                     dev_id: 1,
                     is_hardlink_dup: false,
+                    is_cloud_only: false,
                     is_hidden: false,
                 },
             ],

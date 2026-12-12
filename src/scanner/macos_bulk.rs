@@ -54,6 +54,8 @@ const FSOPT_NOFOLLOW: u32 = 0x0000_0001;
 
 /// Darwin `SF_FIRMLINK`：标识 macOS APFS 根卷指向数据卷的固件链接目录（如 `/Users`）。
 pub const SF_FIRMLINK: u32 = 0x0080_0000;
+/// Darwin `SF_DATALESS`：标识 macOS FileProvider / iCloud Drive 纯云端占位对象（本地不占数据块）。
+pub const SF_DATALESS: u32 = 0x4000_0000;
 /// Darwin `UF_HIDDEN`：隐藏文件/目录标志。
 pub const UF_HIDDEN: u32 = 0x0000_8000;
 
@@ -101,6 +103,8 @@ pub struct BulkEntry {
     pub is_mount_point: bool,
     /// 是否为 APFS Firmlink（如 `/` 下的 `/Users`、`/Applications`）。
     pub is_firmlink: bool,
+    /// 是否为未下载到本地的纯云端占位文件（`SF_DATALESS` 或旧版 `.icloud` 占位存根）。
+    pub is_cloud_only: bool,
     /// 是否带有 macOS 隐藏标记或点前缀。
     pub is_hidden: bool,
 }
@@ -117,6 +121,7 @@ pub struct SingleEntryMeta {
     pub link_count: u32,
     pub is_mount_point: bool,
     pub is_firmlink: bool,
+    pub is_cloud_only: bool,
     pub is_hidden: bool,
 }
 
@@ -371,13 +376,21 @@ pub fn read_dir_bulk(dir_path: &Path, buf: &mut [u8], out: &mut Vec<BulkEntry>) 
             let is_firmlink = (flags & SF_FIRMLINK) != 0;
             let is_hidden = (flags & UF_HIDDEN) != 0 || raw_name.first() == Some(&b'.');
             let name = String::from_utf8_lossy(&raw_name).into_owned();
+            // 识别现代 macOS FileProvider 的 SF_DATALESS 云端无数据对象，以及旧版 iCloud `.xxx.icloud` 存根
+            let is_legacy_icloud =
+                kind == NodeKind::File && name.starts_with('.') && name.ends_with(".icloud");
+            let is_cloud_only = (flags & SF_DATALESS) != 0 || is_legacy_icloud;
 
-            // 只有普通文件计入数据/资源分叉体积；符号链接本身不按目标计费
+            // 只有普通文件计入数据/资源分叉体积；纯云端占位文件物理占用强制归零，避免污染本地 SSD 统计
             let (allocated_size, logical_size) = match kind {
-                NodeKind::File => (
-                    data_alloc.saturating_add(rsrc_alloc),
-                    data_len.saturating_add(rsrc_len),
-                ),
+                NodeKind::File => {
+                    let alloc = if is_cloud_only {
+                        0
+                    } else {
+                        data_alloc.saturating_add(rsrc_alloc)
+                    };
+                    (alloc, data_len.saturating_add(rsrc_len))
+                }
                 NodeKind::Dir | NodeKind::Symlink | NodeKind::Other => (0, 0),
             };
 
@@ -393,6 +406,7 @@ pub fn read_dir_bulk(dir_path: &Path, buf: &mut [u8], out: &mut Vec<BulkEntry>) 
                 link_count,
                 is_mount_point,
                 is_firmlink,
+                is_cloud_only,
                 is_hidden,
             });
         }
@@ -526,17 +540,26 @@ pub fn stat_single_path(path: &Path) -> io::Result<Option<SingleEntryMeta>> {
     let kind = vtype_to_node_kind(obj_type);
     let is_mount_point = (mount_status & (DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER)) != 0;
     let is_firmlink = (flags & SF_FIRMLINK) != 0;
+    let file_name_str = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let name_hidden = path
         .file_name()
         .map(|n| n.as_bytes().first() == Some(&b'.'))
         .unwrap_or(false);
     let is_hidden = (flags & UF_HIDDEN) != 0 || name_hidden;
+    let is_legacy_icloud = kind == NodeKind::File
+        && file_name_str.starts_with('.')
+        && file_name_str.ends_with(".icloud");
+    let is_cloud_only = (flags & SF_DATALESS) != 0 || is_legacy_icloud;
 
     let (allocated_size, logical_size) = match kind {
-        NodeKind::File => (
-            data_alloc.saturating_add(rsrc_alloc),
-            data_len.saturating_add(rsrc_len),
-        ),
+        NodeKind::File => {
+            let alloc = if is_cloud_only {
+                0
+            } else {
+                data_alloc.saturating_add(rsrc_alloc)
+            };
+            (alloc, data_len.saturating_add(rsrc_len))
+        }
         NodeKind::Dir | NodeKind::Symlink | NodeKind::Other => (0, 0),
     };
 
@@ -550,6 +573,7 @@ pub fn stat_single_path(path: &Path) -> io::Result<Option<SingleEntryMeta>> {
         link_count,
         is_mount_point,
         is_firmlink,
+        is_cloud_only,
         is_hidden,
     }))
 }

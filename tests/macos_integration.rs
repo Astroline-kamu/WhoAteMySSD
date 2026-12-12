@@ -160,6 +160,47 @@ fn test_multithreaded_scan_hardlink_dedup_and_filter() {
 }
 
 #[test]
+fn test_cloud_placeholder_excluded_from_local_and_isolated_in_cloud_mode() {
+    let tmp = TempDirGuard::new("cloud_stub");
+    let root = &tmp.0;
+
+    // 本地真实文件 16 KiB + 旧版 iCloud 占位存根（模拟未下载云文件）
+    fs::write(root.join("local.bin"), vec![1u8; 16 * 1024]).unwrap();
+    fs::write(root.join(".big_movie.mp4.icloud"), vec![2u8; 512]).unwrap();
+
+    let session = start_scan(root, Some(2), true);
+    let mut tree = DiskTree::new(root.clone());
+
+    while let Ok(msg) = session.receiver.recv() {
+        match msg {
+            ScanMessage::DirBatch {
+                parent_scan_id,
+                entries,
+            } => {
+                tree.ingest_scan_batch(parent_scan_id, entries, None, SizeMode::Allocated);
+            }
+            ScanMessage::Finished { .. } => break,
+            ScanMessage::PermissionWarning { .. } => {}
+        }
+    }
+    tree.finalize_scan();
+
+    let snap = session.metrics.snapshot();
+    assert_eq!(snap.cloud_only_files, 1, "应识别出 1 个云端占位文件");
+
+    let root_node = tree.get(tree.root()).unwrap();
+    // 本地逻辑口径绝不混入云端占位文件
+    assert_eq!(root_node.logical_size, 16 * 1024);
+    // 云端占位体积独立统计在 cloud_size 中
+    assert_eq!(root_node.cloud_size, 512);
+
+    // 验证 @cloud 过滤在 CloudOnly 模式下精准命中
+    let cloud_filter = FilterQuery::parse("@cloud");
+    tree.recompute_filter(&cloud_filter, SizeMode::CloudOnly);
+    assert_eq!(tree.get(tree.root()).unwrap().filtered_size, 512);
+}
+
+#[test]
 fn test_macos_volumes_enumeration() {
     let vols = list_mounted_volumes();
     assert!(!vols.is_empty(), "应至少枚举出根卷 /");

@@ -127,13 +127,15 @@ fn run_headless_benchmark(target: PathBuf) {
         format_count(tree.alive_nodes as u64)
     );
     println!(
-        "磁盘体积汇总 : 物理占用 {} | 逻辑大小 {}",
+        "磁盘体积汇总 : 物理占用 {} | 本地逻辑 {} | 云端未下载 {}",
         format_bytes(root.allocated_size),
-        format_bytes(root.logical_size)
+        format_bytes(root.logical_size),
+        format_bytes(root.cloud_size)
     );
     println!(
-        "去重与跳过   : 硬链接去重 {} · 跨卷挂载跳过 {} · 权限跳过 {}",
+        "去重与跳过   : 硬链接去重 {} · 云端占位 {} · 跨卷挂载跳过 {} · 权限跳过 {}",
         format_count(m.hardlink_dups),
+        format_count(m.cloud_only_files),
         format_count(m.skipped_mounts),
         format_count(perm_warnings as u64)
     );

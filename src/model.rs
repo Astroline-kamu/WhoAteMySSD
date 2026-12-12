@@ -155,10 +155,13 @@ impl FileCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeMode {
     /// 磁盘实际物理分配大小（APFS `ATTR_FILE_DATAALLOCSIZE + ATTR_FILE_RSRCALLOCSIZE`），
-    /// 能准确反映稀疏文件与 APFS 透明压缩，最接近真实剩余空间消耗。
+    /// 自动剔除 `SF_DATALESS` 云端占位文件，准确反映本地 SSD 真实空间消耗。
     Allocated,
-    /// 文件逻辑字节大小（`ATTR_FILE_DATALENGTH + ATTR_FILE_RSRCLENGTH`）。
+    /// 本地已下载文件的逻辑字节大小（不含 `SF_DATALESS` / `.icloud` 纯云端占位文件）。
     Logical,
+    /// 仅统计未下载到本地的云端占位文件逻辑体积（iCloud Drive / OneDrive / Dropbox 等 `SF_DATALESS` 对象），
+    /// 全程只读元数据、不触发任何云端下载。
+    CloudOnly,
 }
 
 impl SizeMode {
@@ -167,6 +170,7 @@ impl SizeMode {
         match self {
             Self::Allocated => "物理占用",
             Self::Logical => "逻辑大小",
+            Self::CloudOnly => "☁ 云端未下载",
         }
     }
 }
