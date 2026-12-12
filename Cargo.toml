@@ -1,0 +1,53 @@
+# Copyright (c) 2026 Niyredra All rights reserved.
+#
+# @date: 12/12/2026, 03:58 PM
+# @author: Niyredra <Astroline_kamu@outlook.com>
+#
+# https://niyredra.com
+#
+# 在下Niyredra，全宇宙最凶狠的龙！
+# 嗷～
+
+[package]
+name = "who-ate-my-ssd"
+version = "0.1.0"
+edition = "2024"
+authors = ["Niyredra <Astroline_kamu@outlook.com>"]
+license = "MIT"
+description = "Blazing-fast, multithreaded, real-time macOS APFS disk space analyzer with SpaceSniffer-inspired treemap view (getattrlistbulk + FSEvents + Metal)"
+readme = "README.md"
+repository = "https://github.com/Niyredra/WhoAteMySSD"
+homepage = "https://github.com/Niyredra/WhoAteMySSD"
+keywords = ["macos", "apfs", "disk-usage", "treemap", "spacesniffer"]
+categories = ["filesystem", "gui", "os::macos-apis"]
+
+[dependencies]
+# GUI 框架（Apple Silicon 上默认走 wgpu/Metal 硬件加速）
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "system_fonts",
+    "wgpu",
+] }
+# 无锁工作窃取队列与高性能多生产者通道
+crossbeam-deque = "0.8"
+crossbeam-channel = "0.5"
+# Darwin 系统调用 FFI
+libc = "0.2"
+# 高速非加密哈希（用于硬链接 inode 去重与 scan_id 映射）
+rustc-hash = "2"
+# macOS 原生文件选择对话框（NSOpenPanel）
+rfd = "0.18"
+# macOS 原生安全移入废纸篓（NSFileManager）
+trash = "5"
+
+[profile.release]
+# 发布包保持 O3 优化并剔除符号表；关闭 LTO 以大幅压低构建时的磁盘临时空间占用
+opt-level = 3
+lto = false
+strip = "symbols"
+
+[profile.dev.package."*"]
+# 开发模式也把依赖库开优化，保证实时渲染帧率不掉链子
+opt-level = 2

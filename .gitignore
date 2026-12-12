@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+
+# macOS packaging & distribution outputs
+/dist/
+*.app/
+*.dmg
+*.tar.gz
+
+# macOS Finder / IDE noise
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
