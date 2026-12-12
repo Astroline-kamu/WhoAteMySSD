@@ -2,9 +2,9 @@
 
 **一款面向 macOS 的底层、多线程、实时磁盘空间分析工具，交互与视图参考经典 SpaceSniffer。**
 
-[![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Niyredra/WhoAteMySSD)
+[![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Astroline-kamu/WhoAteMySSD)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Metal-orange?logo=rust)](https://www.rust-lang.org/)
-[![CI](https://github.com/Niyredra/WhoAteMySSD/actions/workflows/ci.yml/badge.svg)](https://github.com/Niyredra/WhoAteMySSD/actions/workflows/ci.yml)
+[![CI](https://github.com/Astroline-kamu/WhoAteMySSD/actions/workflows/ci.yml/badge.svg)](https://github.com/Astroline-kamu/WhoAteMySSD/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | 简体中文
@@ -70,7 +70,7 @@ who-ate-my-ssd --bench ~
 需要 macOS 13+、Xcode Command Line Tools 与 Rust 1.95+：
 
 ```bash
-git clone https://github.com/Niyredra/WhoAteMySSD.git
+git clone https://github.com/Astroline-kamu/WhoAteMySSD.git
 cd WhoAteMySSD
 cargo build --release
 

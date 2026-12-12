@@ -16,8 +16,8 @@ authors = ["Niyredra <Astroline_kamu@outlook.com>"]
 license = "MIT"
 description = "Blazing-fast, multithreaded, real-time macOS APFS disk space analyzer with SpaceSniffer-inspired treemap view (getattrlistbulk + FSEvents + Metal)"
 readme = "README.md"
-repository = "https://github.com/Niyredra/WhoAteMySSD"
-homepage = "https://github.com/Niyredra/WhoAteMySSD"
+repository = "https://github.com/Astroline-kamu/WhoAteMySSD"
+homepage = "https://github.com/Astroline-kamu/WhoAteMySSD"
 keywords = ["macos", "apfs", "disk-usage", "treemap", "spacesniffer"]
 categories = ["filesystem", "gui", "os::macos-apis"]
 

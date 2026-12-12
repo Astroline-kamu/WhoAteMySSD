@@ -2,9 +2,9 @@
 
 **A blazing-fast, multithreaded, real-time macOS disk space analyzer with a SpaceSniffer-inspired live treemap.**
 
-[![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Niyredra/WhoAteMySSD)
+[![Platform](https://img.shields.io/badge/platform-macOS%20(Apple%20Silicon%20%7C%20Intel)-black?logo=apple)](https://github.com/Astroline-kamu/WhoAteMySSD)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Metal-orange?logo=rust)](https://www.rust-lang.org/)
-[![CI](https://github.com/Niyredra/WhoAteMySSD/actions/workflows/ci.yml/badge.svg)](https://github.com/Niyredra/WhoAteMySSD/actions/workflows/ci.yml)
+[![CI](https://github.com/Astroline-kamu/WhoAteMySSD/actions/workflows/ci.yml/badge.svg)](https://github.com/Astroline-kamu/WhoAteMySSD/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 English | [简体中文](README_CN.md)
@@ -92,7 +92,7 @@ Type directly into the top filter bar (space = `AND`, `;` or `|` = `OR`):
 Requires macOS 13+ and Rust 1.95+ (with Xcode Command Line Tools):
 
 ```bash
-git clone https://github.com/Niyredra/WhoAteMySSD.git
+git clone https://github.com/Astroline-kamu/WhoAteMySSD.git
 cd WhoAteMySSD
 cargo build --release
 
